@@ -11,3 +11,9 @@ __pycache__/
 *.obj
 .venv/
 keys/private_key.pem
+
+# Local AES and custom signing secrets
+keys/*.hex
+keys/*private*.pem
+certificate.json
+custom-certificate.json

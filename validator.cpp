@@ -31,6 +31,8 @@
 #include <unistd.h>
 #endif
 
+#include "testcase_crypto.hpp"
+
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
@@ -263,40 +265,6 @@ aDlwo+/1yaZcV8PbFVx2jJeVzb8+ywg0XGfeKG3/Xz1t7cwwy5Z4i52H
 -----END PRIVATE KEY-----
 )PEM";
 
-struct TestCase {
-    std::string id, input, expected;
-};
-
-// Python handles authenticated decryption and JSON parsing. This length-prefixed
-// bridge preserves arbitrary UTF-8, embedded newlines and trailing whitespace.
-std::string frame(const std::string& value) {
-    return std::to_string(value.size()) + "\n" + value;
-}
-
-size_t read_size(const std::string& data, size_t& offset) {
-    size_t end = data.find('\n', offset);
-    if (end == std::string::npos || end == offset || end - offset > 10)
-        throw std::runtime_error("Invalid decrypted testcase framing");
-    size_t value = 0;
-    for (; offset < end; ++offset) {
-        char c = data[offset];
-        if (c < '0' || c > '9' || value > data.size() / 10)
-            throw std::runtime_error("Invalid decrypted testcase length");
-        value = value * 10 + static_cast<size_t>(c - '0');
-    }
-    ++offset;
-    if (value > data.size()) throw std::runtime_error("Invalid decrypted testcase length");
-    return value;
-}
-
-std::string read_frame(const std::string& data, size_t& offset) {
-    size_t size = read_size(data, offset);
-    if (size > data.size() - offset) throw std::runtime_error("Truncated decrypted testcase");
-    std::string value = data.substr(offset, size);
-    offset += size;
-    return value;
-}
-
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -318,7 +286,9 @@ int main(int argc, char** argv) {
     argc = wide_count;
     argv = argument_pointers.data();
 #endif
-    std::string input_path, expected_path, testcases_path, private_key_path;
+    std::string input_path, expected_path, testcases_path, private_key_path, secret_key_path, certificate_path;
+    std::string signing_key;
+    nlohmann::json results = nlohmann::json::array();
 #ifdef _WIN32
     std::string python = "python";
 #else
@@ -332,8 +302,8 @@ int main(int argc, char** argv) {
             std::string option = argv[i];
             if (option == "--help" || option == "-h") {
                 std::cout << "validator --input FILE --expected FILE [--timeout SECONDS] [--python EXECUTABLE]\n"
-                             "validator --testcases FILE.enc [--private-key KEY.pem] [--timeout SECONDS] [--python EXECUTABLE]\n"
-                             "Encrypted testcases use the embedded private key unless --private-key is specified.\n"
+                             "validator --testcases FILE.enc --secret-key KEY.hex [--certificate FILE.json] [--private-key SIGNING.pem] [--timeout SECONDS] [--python EXECUTABLE]\n"
+                             "AES key decrypts testcases; ECDSA private key signs certificates (embedded demo key by default).\n"
                              "執行同目錄的 hello.py；預設時間上限為 5 秒。\n";
                 return 0;
             }
@@ -345,6 +315,8 @@ int main(int argc, char** argv) {
             if (option == "--input") input_path = value;
             else if (option == "--expected") expected_path = value;
             else if (option == "--testcases") testcases_path = value;
+            else if (option == "--secret-key") secret_key_path = value;
+            else if (option == "--certificate") certificate_path = value;
             else if (option == "--private-key") private_key_path = value;
             else if (option == "--python") python = value;
             else if (option == "--timeout") {
@@ -356,10 +328,21 @@ int main(int argc, char** argv) {
             } else throw std::runtime_error("未知參數：" + option);
         }
         if (testcases_path.empty()) {
-            if (input_path.empty() || expected_path.empty() || !private_key_path.empty())
+            if (input_path.empty() || expected_path.empty() || !secret_key_path.empty())
                 throw std::runtime_error("必須指定 --input 與 --expected，或 --testcases");
         } else if (!input_path.empty() || !expected_path.empty()) {
             throw std::runtime_error("--testcases 不能混用 --input / --expected");
+        }
+        if (!private_key_path.empty() && certificate_path.empty())
+            throw std::runtime_error("--private-key requires --certificate");
+        if (!certificate_path.empty()) {
+            auto target = fs::weakly_canonical(expand_home(certificate_path));
+            for (const auto& source : {input_path, expected_path, testcases_path, secret_key_path, private_key_path})
+                if (!source.empty() && target == fs::weakly_canonical(expand_home(source)))
+                    throw std::runtime_error("Certificate must not overwrite input or key files");
+            if (fs::exists(target)) throw std::runtime_error("Certificate output already exists");
+            signing_key = private_key_path.empty() ? EMBEDDED_PRIVATE_KEY : read_test_file(expand_home(private_key_path));
+            testcase_crypto::sign("", signing_key);
         }
         // 含目錄的 Python 路徑須在切換子程序工作目錄前解析。
         if (fs::u8path(python).has_parent_path()) python = fs::absolute(fs::u8path(python)).u8string();
@@ -368,27 +351,8 @@ int main(int argc, char** argv) {
         if (testcases_path.empty()) {
             cases.push_back({"", read_test_file(expand_home(input_path)), read_test_file(expand_home(expected_path))});
         } else {
-            auto helper = script.parent_path() / "scripts" / "crypto_testcases.py";
-            if (!fs::is_regular_file(helper)) throw std::runtime_error("Missing scripts/crypto_testcases.py");
-            std::string private_key = private_key_path.empty() ? EMBEDDED_PRIVATE_KEY :
-                                      read_test_file(expand_home(private_key_path));
-            // Pass PEM through stdin, not command-line arguments or a separate key file.
-            std::string request = frame(fs::absolute(expand_home(testcases_path)).u8string()) +
-                                  frame(private_key);
-            Result decoded = run(helper, python, request, 30);
-            if (decoded.timeout || decoded.code != 0)
-                throw std::runtime_error("Testcase decryption failed: " + decoded.err);
-            size_t offset = 0;
-            size_t count = read_size(decoded.out, offset);
-            if (!count) throw std::runtime_error("No testcases found");
-            for (size_t i = 0; i < count; ++i) {
-                TestCase item;
-                item.id = read_frame(decoded.out, offset);
-                item.input = read_frame(decoded.out, offset);
-                item.expected = read_frame(decoded.out, offset);
-                cases.push_back(std::move(item));
-            }
-            if (offset != decoded.out.size()) throw std::runtime_error("Unexpected decrypted testcase data");
+            if (secret_key_path.empty()) throw std::runtime_error("--testcases requires --secret-key");
+            cases = testcase_crypto::load(expand_home(testcases_path), read_test_file(expand_home(secret_key_path)));
         }
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n'; return 2;
@@ -402,6 +366,7 @@ int main(int argc, char** argv) {
             Result result = run(script, python, input, timeout);
             auto actual = normalize_output(result.out), answer = normalize_output(expected);
             bool passed = !result.timeout && result.code == 0 && valid_utf8(result.out) && actual == answer;
+            results.push_back({{"id", item.id}, {"passed", passed}, {"timeout", result.timeout}, {"exit_code", result.code}});
             std::string message;
             if (result.timeout) message = "執行逾時，已停止執行程式。";
             else if (result.code != 0) message = "執行失敗：結束代碼 " + std::to_string(result.code);
@@ -425,7 +390,21 @@ int main(int argc, char** argv) {
             if (!result.err.empty()) print_output("程式錯誤訊息（stderr）", result.err);
             if (!passed) status = 1;
         } catch (const std::exception& error) {
+            results.push_back({{"id", item.id}, {"passed", false}});
             std::cout << "FAIL：無法啟動或執行程式：" << error.what() << '\n'; status = 1;
+        }
+    }
+    if (!certificate_path.empty()) {
+        try {
+            std::string payload = nlohmann::json({{"format", "validator-certificate-v1"},
+                {"passed", status == 0}, {"results", results}}).dump();
+            nlohmann::json envelope = {{"payload", payload}, {"signature", testcase_crypto::sign(payload, signing_key)}};
+            std::ofstream output(expand_home(certificate_path), std::ios::binary);
+            output << envelope.dump(2) << '\n';
+            output.close();
+            if (!output) throw std::runtime_error("Cannot write certificate");
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n'; return 2;
         }
     }
     return status;

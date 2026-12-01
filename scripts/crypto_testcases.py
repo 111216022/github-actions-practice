@@ -1,21 +1,17 @@
-"""ECDH P-256 + HKDF-SHA256 + AES-256-GCM testcase encryption."""
+"""AES-256-GCM testcase encryption and ECDSA P-256 certificate verification."""
 
 import argparse
-import io
 import json
 import os
 from pathlib import Path
-import sys
 
-from cryptography.exceptions import InvalidTag
+from cryptography.exceptions import InvalidTag, InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
-MAGIC = b"TESTCASES-ENC-v1\x00"
-INFO = b"testcases/ecdh-p256/hkdf-sha256/aes-256-gcm/v1"
+MAGIC = b"TESTCASES-ENC-v2\x00"
 
 
 def validate_cases(data):
@@ -36,10 +32,18 @@ def validate_cases(data):
     return cases
 
 
-def derive_key(private, public, salt):
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=INFO).derive(
-        private.exchange(ec.ECDH(), public)
-    )
+def aes_key(data):
+    text = data.decode("ascii").strip()
+    if len(text) != 64 or any(c not in "0123456789abcdefABCDEF" for c in text):
+        raise ValueError("AES key must contain exactly 64 hexadecimal characters")
+    return bytes.fromhex(text)
+
+
+def generate_secret(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(os.urandom(32).hex() + "\n")
 
 
 def check_key(key, private=False):
@@ -68,55 +72,35 @@ def generate_keys(private_path, public_path):
                                                   serialization.PublicFormat.SubjectPublicKeyInfo))
 
 
-def encrypt(data, public_pem):
+def encrypt(data, secret):
     validate_cases(data)
-    public = check_key(serialization.load_pem_public_key(public_pem))
-    ephemeral = ec.generate_private_key(ec.SECP256R1())
-    salt, nonce = os.urandom(32), os.urandom(12)
-    point = ephemeral.public_key().public_bytes(serialization.Encoding.X962,
-                                               serialization.PublicFormat.UncompressedPoint)
-    header = MAGIC + point + salt + nonce
-    return header + AESGCM(derive_key(ephemeral, public, salt)).encrypt(nonce, data, header)
+    key = aes_key(secret)
+    nonce = os.urandom(12)
+    header = MAGIC + nonce
+    return header + AESGCM(key).encrypt(nonce, data, header)
 
 
-def decrypt(data, private_pem):
-    header_size = len(MAGIC) + 65 + 32 + 12
+def decrypt(data, secret):
+    header_size = len(MAGIC) + 12
     if not data.startswith(MAGIC) or len(data) < header_size + 16:
-        raise ValueError("Invalid encrypted testcase format/version")
-    private = check_key(serialization.load_pem_private_key(private_pem, password=None), True)
-    offset = len(MAGIC)
-    public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), data[offset:offset + 65])
-    salt = data[offset + 65:offset + 97]
-    nonce = data[offset + 97:header_size]
-    plain = AESGCM(derive_key(private, public, salt)).decrypt(nonce, data[header_size:], data[:header_size])
+        raise ValueError("Invalid encrypted testcase format/version (expected AES v2)")
+    plain = AESGCM(aes_key(secret)).decrypt(data[len(MAGIC):header_size],
+                                           data[header_size:], data[:header_size])
     validate_cases(plain)
     return plain
 
 
-def read_frame(stream):
-    size = stream.readline()
-    if not size.endswith(b"\n") or not size[:-1].isdigit():
-        raise ValueError("Invalid validator request")
-    data = stream.read(int(size))
-    if len(data) != int(size):
-        raise ValueError("Truncated validator request")
-    return data.decode("utf-8")
-
-
-def validator_frames():
-    # No command-line arguments: internal bridge used by validator.cpp.
-    encrypted = Path(read_frame(sys.stdin.buffer))
-    private_pem = read_frame(sys.stdin.buffer).encode("utf-8")
-    if sys.stdin.buffer.read(1):
-        raise ValueError("Unexpected validator request data")
-    cases = validate_cases(decrypt(encrypted.read_bytes(), private_pem))
-    result = io.BytesIO()
-    result.write(f"{len(cases)}\n".encode("ascii"))
-    for case in cases:
-        for field in ("id", "input", "expected"):
-            value = case[field].encode("utf-8")
-            result.write(f"{len(value)}\n".encode("ascii") + value)
-    sys.stdout.buffer.write(result.getvalue())
+def verify_certificate(data, public_pem):
+    envelope = json.loads(data)
+    if not isinstance(envelope, dict) or set(envelope) != {"payload", "signature"}:
+        raise ValueError("Invalid certificate envelope")
+    public = check_key(serialization.load_pem_public_key(public_pem))
+    public.verify(bytes.fromhex(envelope["signature"]), envelope["payload"].encode("utf-8"),
+                  ec.ECDSA(hashes.SHA256()))
+    payload = json.loads(envelope["payload"])
+    if payload.get("format") != "validator-certificate-v1":
+        raise ValueError("Unsupported certificate version")
+    return payload
 
 
 def main():
@@ -125,28 +109,38 @@ def main():
     keygen = commands.add_parser("keygen")
     keygen.add_argument("--private-key", type=Path, default=Path("keys/private_key.pem"))
     keygen.add_argument("--public-key", type=Path, default=Path("keys/public_key.pem"))
-    for name, key in (("encrypt", "public"), ("decrypt", "private")):
+    secretgen = commands.add_parser("secret-keygen")
+    secretgen.add_argument("--secret-key", type=Path, default=Path("keys/secret_key.hex"))
+    verify = commands.add_parser("verify")
+    verify.add_argument("--input", type=Path, required=True)
+    verify.add_argument("--public-key", type=Path, required=True)
+    for name, key in (("encrypt", "secret"), ("decrypt", "secret")):
         command = commands.add_parser(name)
         command.add_argument("--input", type=Path, required=True)
         command.add_argument("--output", type=Path, required=True)
         command.add_argument(f"--{key}-key", type=Path, required=True)
     try:
-        if len(sys.argv) == 1:
-            validator_frames()
-            return
         args = parser.parse_args()
         if args.command == "keygen":
             generate_keys(args.private_key, args.public_key)
+        elif args.command == "secret-keygen":
+            generate_secret(args.secret_key)
+        elif args.command == "verify":
+            payload = verify_certificate(args.input.read_bytes(), args.public_key.read_bytes())
+            print("Signature valid; result: " + ("PASS" if payload["passed"] else "FAIL"))
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            key_path = args.public_key if args.command == "encrypt" else args.private_key
+            key_path = args.secret_key
             if args.output.resolve() in (args.input.resolve(), key_path.resolve()):
                 raise ValueError("Output must not overwrite the input or key")
             transform = encrypt if args.command == "encrypt" else decrypt
             data = transform(args.input.read_bytes(), key_path.read_bytes())
             args.output.write_bytes(data)
+    except InvalidSignature:
+        parser.exit(2, "error: Invalid certificate signature\n")
     except InvalidTag:
         parser.exit(2, "error: Decryption failed: wrong key or modified ciphertext\n")
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         parser.exit(2, f"error: {error}\n")
 
 

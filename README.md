@@ -1,7 +1,7 @@
 # github-actions-practice
 Practice project for learning GitHub Actions
 
-加密 JSON 測資與 validator 的 `--testcases` 用法，請看 [加密測資說明](docs/encrypted-testcases.md)。
+AES 對稱加密測資、validator 的 `--testcases` 用法與 ECDSA 結果簽章，請看 [加密測資說明](docs/encrypted-testcases.md)。
 
 ## 逐行註解閱讀方式
 
@@ -21,6 +21,8 @@ Markdown 的 `#` 是標題、三個反引號包住的是程式區塊，文件本
 從輸入測資檔案讀取內容，固定執行專案內的 `hello.py`，再與預期輸出檔案自動比對。
 結果直接顯示在終端機，不需要 GUI 或互動操作。
 需要支援 C++17 的編譯器，以及 Python 3.9 以上（用來執行受測的 hello.py）。
+編譯還需要 OpenSSL 3 的開發套件與 nlohmann/json 標頭；解密與 JSON 解析直接在 C++ 中完成。
+在 MSYS2 UCRT64 終端機安裝：`pacman -S --needed mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-nlohmann-json`。
 
 Windows 的 VS Code 已設定使用 `C:\msys64\ucrt64\bin\g++.exe`。
 先開啟要編譯的 `validator.cpp` 或 `examples/sum.cpp`，再按 **Ctrl+Shift+B**，即可在原始碼旁產生同名 `.exe`。
@@ -31,14 +33,14 @@ Windows 的 VS Code 已設定使用 `C:\msys64\ucrt64\bin\g++.exe`。
 ```powershell
 # 將新版編譯器加入目前終端機的 PATH。
 $env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH
-g++ -std=c++17 -O2 -Wall -Wextra -pedantic -static validator.cpp -o validator.exe
+g++ -std=c++17 -O2 -Wall -Wextra -pedantic -static validator.cpp -o validator.exe -lcrypto -lws2_32 -lgdi32 -lcrypt32
 # 編譯及執行兩數相加的 C++ 範例。
 g++ -std=c++17 -O2 -Wall -Wextra -pedantic -static examples/sum.cpp -o examples/sum.exe
 "2 3" | .\examples\sum.exe
 ```
 
-Linux 使用 `g++ -std=c++17 -O2 -Wall -Wextra validator.cpp -o validator`，下列指令的 `.\validator.exe` 改成 `./validator`。
-MSVC 可在 Developer PowerShell 使用 `cl /std:c++17 /EHsc /utf-8 validator.cpp /Fe:validator.exe`。
+Linux 先安裝 `libssl-dev` 與 `nlohmann-json3-dev`，再使用 `g++ -std=c++17 -O2 -Wall -Wextra validator.cpp -o validator -lcrypto`，下列指令的 `.\validator.exe` 改成 `./validator`。
+MSVC 需另備相容的 OpenSSL 與 JSON 開發套件、設定 include/lib 路徑並連結 libcrypto；目前驗證的 Windows 建置環境是 MSYS2 UCRT64。
 
 ### 使用方式
 
@@ -74,21 +76,21 @@ Windows 預設使用 PATH 中的 `python`，Linux 使用 `python3`；可用 `--p
 
 ### 已附測資
 
-[testcases/sum](testcases/sum/README.md) 提供 **12 組兩數相加測資**，每組包含輸入檔與正確答案檔。
+[testcases/testcases.json](testcases/testcases.json) 提供 **12 組兩數相加測資**，每筆包含 `id`、`input` 與 `expected`。
 涵蓋正數、零、負數、正負混合、相消、大數、32 位元整數邊界、分行與空白格式。
 
 ```powershell
-# 執行第 01 組正數加法測資，將 hello.py 的實際結果與同名答案檔比對。
-.\validator.exe --input ".\testcases\sum\01_positive.input.txt" --expected ".\testcases\sum\01_positive.expected.txt"
+# 先依加密測資說明產生 AES key 與密文，再逐筆驗證全部測資。
+.\validator.exe --testcases testcases/testcases.enc.json --secret-key keys/secret_key.hex --python python
 ```
 
-資料夾說明中也提供跑完全部 12 組的 PowerShell 迴圈。
+請直接修改 JSON 維護測資；原本 01～12 的 24 個文字檔已移除。修改後依[加密測資說明](docs/encrypted-testcases.md)重新產生密文。
 這些測資適用於 `hello.py` 範例的兩數相加規格；其他題目需要對應的題目規格與答案。
 
 ### GitHub Actions 自動驗證
 
 [hello.yml](.github/workflows/hello.yml) 會在每次 push 時自動觸發，不限分支。
-第一次請將 Workflow、`hello.py`、`validator.cpp`、`tests` 與 `testcases/sum` 測資一併提交並推送到 GitHub。
+第一次請將 Workflow、`hello.py`、`validator.cpp`、`testcase_crypto.hpp`、`scripts`、`requirements.txt`、`tests`、`keys/public_key.pem` 與 `testcases/testcases.json` 一併提交並推送到 GitHub。
 之後學生只要修改 `hello.py`、commit 並 push，就不需要在本機開終端機執行 validator。
 
 ```text
@@ -97,13 +99,13 @@ Windows 預設使用 PATH 中的 `python`，Linux 使用 `python3`；可用 `--p
                                                    └─ 任一 FAIL → 紅叉
 ```
 
-Workflow 會編譯 C++17 Validator、準備 Python 3.12 並執行整合測試，再搜尋 `testcases/sum/*.input.txt`，搭配同名的 `.expected.txt` 呼叫 validator。
-目前共 12 組；日後新增同格式的測資檔案並推送，也會自動納入驗證。
+Workflow 會編譯 C++17 Validator、準備 Python 3.12 並執行整合測試，再從 `testcases/testcases.json` 產生當次使用的 AES key 與密文，交給 validator 驗證。
+目前共 12 組；日後直接在 JSON 新增測資並推送，即會自動納入驗證。CI 不需要本機私密金鑰。
 每組解答最多執行 5 秒，失敗後仍會繼續驗證其餘測資。
-答案錯誤、程式異常、逾時、缺少答案檔或完全沒有測資，都會讓驗證步驟失敗。
+答案錯誤、程式異常、逾時、JSON 格式錯誤或完全沒有測資，都會讓驗證步驟失敗。
 
 推送後，到 GitHub 儲存庫的 **Actions → Validate hello.py → 該次執行 → run-python → Run validator**，
-展開各測資群組即可查看 PASS／FAIL；失敗時會顯示原因及相關輸出。
+執行紀錄中可查看各筆測資的 PASS／FAIL；失敗時會顯示原因及相關輸出。
 GitHub 依步驟的結束代碼判定成功或失敗（[官方說明](https://docs.github.com/en/actions/how-tos/create-and-publish-actions/set-exit-codes)）。
 
 ### 參數說明

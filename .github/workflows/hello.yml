@@ -24,33 +24,20 @@ jobs: # 定義工作流程中要執行的工作。
         run: python -m pip install -r requirements.txt
 
       - name: Build C++ validator
-        run: g++ -std=c++17 -O2 -Wall -Wextra -pedantic validator.cpp -o validator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev nlohmann-json3-dev
+          g++ -std=c++17 -O2 -Wall -Wextra -pedantic validator.cpp -o validator -lcrypto
 
       - name: Test validator
         run: python -m unittest discover -s tests -v
 
-      - name: Run validator
-        shell: bash # 下方迴圈使用 Ubuntu 的 Bash 語法。
+      - name: Prepare encrypted testcases
+        shell: bash
         run: |
-          # 找出所有輸入測資；沒有測資時視為失敗，避免誤判通過。
-          shopt -s nullglob
-          inputs=(testcases/sum/*.input.txt)
-          if [ "${#inputs[@]}" -eq 0 ]; then
-            echo "::error::No test cases found in testcases/sum"
-            exit 1
-          fi
+          python scripts/crypto_testcases.py secret-keygen --secret-key "$RUNNER_TEMP/testcases-key.hex"
+          python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output "$RUNNER_TEMP/testcases.enc.json" --secret-key "$RUNNER_TEMP/testcases-key.hex"
 
-          # 每組呼叫一次 validator；失敗後繼續，讓學生看到全部結果。
-          status=0
-          for input in "${inputs[@]}"; do
-            expected="${input%.input.txt}.expected.txt"
-            echo "::group::${input}"
-            if ./validator --input "$input" --expected "$expected" --timeout 5; then
-              : # 此組通過，保留目前的整體結果。
-            else
-              status=1 # 答案錯誤、執行異常、逾時或測資缺失皆判定失敗。
-            fi
-            echo "::endgroup::"
-          done
-          # 全部通過回傳 0（綠勾）；任一組失敗回傳 1（紅叉）。
-          exit "$status"
+      - name: Run validator
+        shell: bash
+        run: ./validator --testcases "$RUNNER_TEMP/testcases.enc.json" --secret-key "$RUNNER_TEMP/testcases-key.hex" --python python --timeout 5

@@ -14,7 +14,11 @@
                 "-static",
                 "${file}",
                 "-o",
-                "${fileDirname}/${fileBasenameNoExtension}.exe"
+                "${fileDirname}/${fileBasenameNoExtension}.exe",
+                "-lcrypto",
+                "-lws2_32",
+                "-lgdi32",
+                "-lcrypt32"
             ],
             "options": {
                 "cwd": "${fileDirname}",
