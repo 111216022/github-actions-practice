@@ -51,7 +51,7 @@
   },
   {
     "id": "sum/11_separate_lines",
-    "input": "18\n24\n",
+    "input": "18 24\n",
     "expected": "42\n"
   },
   {

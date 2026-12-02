@@ -3,6 +3,10 @@
 #include <array>
 #include <algorithm>
 #include <climits>
+#include <cmath>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -92,8 +96,7 @@ inline std::string decrypt(const std::vector<unsigned char>& data, const std::st
     return plain;
 }
 
-inline std::vector<TestCase> load(const std::filesystem::path& path, const std::string& secret) {
-    std::string plain = decrypt(read_binary(path), secret);
+inline std::vector<TestCase> parse(const std::string& plain) {
     nlohmann::json document;
     try {
         document = nlohmann::json::parse(plain);
@@ -116,6 +119,61 @@ inline std::vector<TestCase> load(const std::filesystem::path& path, const std::
     }
     return cases;
 }
+// Project canonical JSON v1: ASCII strings, sorted keys, binary64 numbers.
+inline std::string canonical_json(const nlohmann::json& value) {
+    if (value.is_object()) {
+        std::string out = "{";
+        bool first = true;
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            if (!first) out += ",";
+            first = false;
+            out += canonical_json(nlohmann::json(it.key())) + ":" + canonical_json(it.value());
+        }
+        return out + "}";
+    }
+    if (value.is_array()) {
+        std::string out = "[";
+        for (size_t i = 0; i < value.size(); ++i) {
+            if (i) out += ",";
+            out += canonical_json(value[i]);
+        }
+        return out + "]";
+    }
+    if (value.is_number()) {
+        double number = value.get<double>();
+        if (!std::isfinite(number) || (value.is_number_integer() && std::abs(number) > 9007199254740991.0))
+            throw std::runtime_error("Unsupported canonical JSON number");
+        if (number == 0) return "0";
+        std::ostringstream stream;
+        stream.imbue(std::locale::classic());
+        stream << std::scientific << std::setprecision(16) << number;
+        auto text = stream.str();
+        auto exponent = text.find('e');
+        return text.substr(0, exponent) + "e" + std::to_string(std::stoi(text.substr(exponent + 1)));
+    }
+    auto text = value.dump(-1, ' ', true);
+    // Python ensure_ascii also escapes DEL (U+007F).
+    std::string out;
+    for (char c : text) {
+        if (c == 127) out += "\\u007f";
+        else out += c;
+    }
+    return out;
+}
+
+inline std::string sha256(const std::string& data) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    if (EVP_Digest(data.data(), data.size(), digest, &size, EVP_sha256(), nullptr) != 1)
+        throw std::runtime_error("Cannot compute SHA-256");
+    std::string hex;
+    for (unsigned int i = 0; i < size; ++i) {
+        hex += "0123456789abcdef"[digest[i] >> 4];
+        hex += "0123456789abcdef"[digest[i] & 15];
+    }
+    return hex;
+}
+
 // ECDSA P-256 / SHA-256; signatures use ASN.1 DER encoded as hexadecimal.
 inline std::string sign(const std::string& payload, const std::string& pem) {
     auto check = [](bool ok) { if (!ok) throw std::runtime_error("ECDSA signing failed: expected P-256 private key"); };

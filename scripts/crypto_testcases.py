@@ -1,5 +1,8 @@
 """AES-256-GCM testcase encryption and ECDSA P-256 certificate verification."""
 
+import math
+import hashlib
+import hmac
 import argparse
 import json
 import os
@@ -90,17 +93,107 @@ def decrypt(data, secret):
     return plain
 
 
+def canonical_json(value):
+    """Project canonical JSON v1; returns the exact UTF-8 bytes signed by v3."""
+    if isinstance(value, dict):
+        return b"{" + b",".join(canonical_json(k) + b":" + canonical_json(value[k]) for k in sorted(value)) + b"}"
+    if isinstance(value, list):
+        return b"[" + b",".join(canonical_json(item) for item in value) + b"]"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, int) and abs(value) > 9007199254740991:
+            raise ValueError("Unsupported canonical JSON integer")
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("Unsupported canonical JSON number")
+        if number == 0:
+            return b"0"
+        mantissa, exponent = format(number, ".16e").split("e")
+        return (mantissa + "e" + str(int(exponent))).encode("ascii")
+    if isinstance(value, str):
+        value.encode("utf-8")  # Reject lone surrogates.
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key: " + key)
+        result[key] = value
+    return result
+
+
 def verify_certificate(data, public_pem):
-    envelope = json.loads(data)
+    envelope = json.loads(data, object_pairs_hook=unique_object)
     if not isinstance(envelope, dict) or set(envelope) != {"payload", "signature"}:
         raise ValueError("Invalid certificate envelope")
     public = check_key(serialization.load_pem_public_key(public_pem))
-    public.verify(bytes.fromhex(envelope["signature"]), envelope["payload"].encode("utf-8"),
-                  ec.ECDSA(hashes.SHA256()))
-    payload = json.loads(envelope["payload"])
-    if payload.get("format") != "validator-certificate-v1":
-        raise ValueError("Unsupported certificate version")
+    payload = envelope["payload"]
+    if isinstance(payload, dict):
+        if payload.get("format") not in {"validator-certificate-v3", "validator-certificate-v4"}:
+            raise ValueError("Unsupported object certificate version")
+        signed = canonical_json(payload)
+    elif isinstance(payload, str):
+        signed = payload.encode("utf-8")
+    else:
+        raise ValueError("Invalid certificate payload")
+    public.verify(bytes.fromhex(envelope["signature"]), signed, ec.ECDSA(hashes.SHA256()))
+    if isinstance(payload, str):
+        payload = json.loads(payload, object_pairs_hook=unique_object)
+        if not isinstance(payload, dict) or payload.get("format") not in {"validator-certificate-v1", "validator-certificate-v2"}:
+            raise ValueError("Unsupported certificate version")
+    if payload.get("format") == "validator-certificate-v4":
+        fields = {"algorithm", "format", "passed", "runtime_ns", "source_code", "source_file", "tests_sha256", "total"}
+        if set(payload) != fields or payload["algorithm"] != "ECDSA-P256-SHA256":
+            raise ValueError("Invalid v4 certificate schema/algorithm")
+        if any(type(payload[k]) is not int for k in ("passed", "total", "runtime_ns")):
+            raise ValueError("v4 counts and runtime_ns must be integers")
+        if not (0 <= payload["passed"] <= payload["total"] and payload["total"] > 0 and payload["runtime_ns"] >= 0):
+            raise ValueError("Invalid v4 counts or runtime")
+        if not all(isinstance(payload[k], str) for k in ("source_code", "source_file", "tests_sha256")):
+            raise ValueError("Invalid v4 string fields")
     return payload
+
+
+def certificate_passed(payload):
+    if payload.get("format") == "validator-certificate-v4":
+        return payload["passed"] == payload["total"]
+    return payload["passed"]
+
+
+def verify_testcases(payload, testcases=None, test_input=None, test_expected=None):
+    """Compare files only after verify_certificate has authenticated the payload."""
+    recorded = payload.get("tests_sha256")
+    if not isinstance(recorded, str) or len(recorded) != 64 or any(c not in "0123456789abcdef" for c in recorded):
+        raise ValueError("Certificate has no valid tests_sha256; rerun validator to create a new certificate")
+    if payload.get("format") == "validator-certificate-v4":
+        if testcases is not None:
+            if test_input is not None or test_expected is not None:
+                raise ValueError("--testcases cannot be combined with --test-input/--test-expected")
+            data = testcases.read_bytes()  # Exact original plaintext JSON bytes, including BOM/whitespace.
+        else:
+            if test_input is None or test_expected is None:
+                raise ValueError("Provide plaintext --testcases or both --test-input and --test-expected")
+            parts = [p.read_bytes().decode("utf-8-sig") for p in (test_input, test_expected)]
+            data = canonical_json([{"id": "", "input": parts[0], "expected": parts[1]}])
+        if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), recorded):
+            raise ValueError("Testcases SHA-256 mismatch: supplied plaintext testcases differ from recorded testcases")
+        return
+    if testcases is not None:
+        if test_input is not None or test_expected is not None:
+            raise ValueError("--testcases cannot be combined with --test-input/--test-expected")
+        if payload.get("tests_hash_scope") != "encrypted-file-v1":
+            raise ValueError("Certificate requires --test-input and --test-expected")
+        data = testcases.read_bytes()
+    else:
+        if test_input is None or test_expected is None:
+            raise ValueError("Provide --testcases or both --test-input and --test-expected")
+        if payload.get("tests_hash_scope") != "input-expected-utf8-v1":
+            raise ValueError("Certificate requires the encrypted --testcases file")
+        parts = [path.read_bytes().decode("utf-8-sig").encode("utf-8") for path in (test_input, test_expected)]
+        data = b"".join(str(len(part)).encode("ascii") + b":" + part for part in parts)
+    if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), recorded):
+        raise ValueError("Testcases SHA-256 mismatch: supplied testcases differ from the recorded testcases")
 
 
 def main():
@@ -114,6 +207,9 @@ def main():
     verify = commands.add_parser("verify")
     verify.add_argument("--input", type=Path, required=True)
     verify.add_argument("--public-key", type=Path, required=True)
+    verify.add_argument("--testcases", type=Path, help="Compare plaintext JSON for v4; encrypted testcase file for v2/v3")
+    verify.add_argument("--test-input", type=Path)
+    verify.add_argument("--test-expected", type=Path)
     for name, key in (("encrypt", "secret"), ("decrypt", "secret")):
         command = commands.add_parser(name)
         command.add_argument("--input", type=Path, required=True)
@@ -127,7 +223,12 @@ def main():
             generate_secret(args.secret_key)
         elif args.command == "verify":
             payload = verify_certificate(args.input.read_bytes(), args.public_key.read_bytes())
-            print("Signature valid; result: " + ("PASS" if payload["passed"] else "FAIL"))
+            if any(path is not None for path in (args.testcases, args.test_input, args.test_expected)):
+                verify_testcases(payload, args.testcases, args.test_input, args.test_expected)
+                print("Testcases SHA-256 matches the signed certificate")
+            else:
+                print("Testcases not checked (no testcase files supplied)")
+            print("Signature valid; result: " + ("PASS" if certificate_passed(payload) else "FAIL"))
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             key_path = args.secret_key
