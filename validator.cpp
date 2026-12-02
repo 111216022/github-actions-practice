@@ -277,6 +277,8 @@ fs::path executable_path(const char* argv0) {
 }
 
 // Embedded demo key: available to anyone with the source or executable.
+constexpr char EMBEDDED_AES_KEY[] = "657b0fe8114006310ef3a99c6fe2c45e3aaa6067f3295faeda3563933dc82f28";
+
 constexpr char EMBEDDED_PRIVATE_KEY[] = R"PEM(-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3hrfFofeX1mFHUSZ
 mx8C+3X7DtIPngKdG9hftNuJfqehRANCAASy7nOe7RKQE6vDWZe1ick4B8Kyzdru
@@ -321,8 +323,8 @@ int main(int argc, char** argv) {
             std::string option = argv[i];
             if (option == "--help" || option == "-h") {
                 std::cout << "validator --input FILE --expected FILE [--timeout SECONDS] [--python EXECUTABLE]\n"
-                             "validator --testcases FILE.enc --secret-key KEY.hex [--certificate FILE.json] [--private-key SIGNING.pem] [--timeout SECONDS] [--python EXECUTABLE]\n"
-                             "AES key decrypts testcases; ECDSA private key signs certificates (embedded demo key by default).\n"
+                             "validator --testcases FILE.enc [--secret-key KEY.hex] [--certificate FILE.json] [--private-key SIGNING.pem] [--timeout SECONDS] [--python EXECUTABLE]\n"
+                             "Embedded AES key decrypts testcases by default; ECDSA private key signs certificates (embedded demo key by default).\n"
                              "執行同目錄的 hello.py；預設時間上限為 5 秒。\n";
                 return 0;
             }
@@ -378,9 +380,9 @@ int main(int argc, char** argv) {
                 {{"id", item.id}, {"input", item.input}, {"expected", item.expected}}}));
             tests_hash = testcase_crypto::sha256(plain);
         } else {
-            if (secret_key_path.empty()) throw std::runtime_error("--testcases requires --secret-key");
             auto encrypted = testcase_crypto::read_binary(expand_home(testcases_path));
-            auto plain = testcase_crypto::decrypt(encrypted, read_test_file(expand_home(secret_key_path)));
+            auto secret = secret_key_path.empty() ? std::string(EMBEDDED_AES_KEY) : read_test_file(expand_home(secret_key_path));
+            auto plain = testcase_crypto::decrypt(encrypted, secret);
             cases = testcase_crypto::parse(plain);
             tests_hash = testcase_crypto::sha256(plain);
         }

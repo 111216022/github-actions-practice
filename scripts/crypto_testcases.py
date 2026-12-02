@@ -1,5 +1,6 @@
 """AES-256-GCM testcase encryption and ECDSA P-256 certificate verification."""
 
+import re
 import math
 import hashlib
 import hmac
@@ -40,6 +41,13 @@ def aes_key(data):
     if len(text) != 64 or any(c not in "0123456789abcdefABCDEF" for c in text):
         raise ValueError("AES key must contain exactly 64 hexadecimal characters")
     return bytes.fromhex(text)
+
+
+def embedded_secret(source):
+    matches = re.findall(r'constexpr char EMBEDDED_AES_KEY\[\] = "([0-9a-fA-F]{64})";', source.read_text(encoding="utf-8"))
+    if len(matches) != 1:
+        raise ValueError("Expected exactly one EMBEDDED_AES_KEY in validator source")
+    return matches[0].encode("ascii")
 
 
 def generate_secret(path):
@@ -214,7 +222,9 @@ def main():
         command = commands.add_parser(name)
         command.add_argument("--input", type=Path, required=True)
         command.add_argument("--output", type=Path, required=True)
-        command.add_argument(f"--{key}-key", type=Path, required=True)
+        keys = command.add_mutually_exclusive_group(required=True)
+        keys.add_argument(f"--{key}-key", type=Path)
+        keys.add_argument("--validator-source", type=Path, help="Use the AES key embedded in validator.cpp")
     try:
         args = parser.parse_args()
         if args.command == "keygen":
@@ -231,11 +241,12 @@ def main():
             print("Signature valid; result: " + ("PASS" if certificate_passed(payload) else "FAIL"))
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            key_path = args.secret_key
+            key_path = args.secret_key or args.validator_source
             if args.output.resolve() in (args.input.resolve(), key_path.resolve()):
                 raise ValueError("Output must not overwrite the input or key")
             transform = encrypt if args.command == "encrypt" else decrypt
-            data = transform(args.input.read_bytes(), key_path.read_bytes())
+            secret = args.secret_key.read_bytes() if args.secret_key else embedded_secret(args.validator_source)
+            data = transform(args.input.read_bytes(), secret)
             args.output.write_bytes(data)
     except InvalidSignature:
         parser.exit(2, "error: Invalid certificate signature\n")

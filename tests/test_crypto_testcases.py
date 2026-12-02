@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from cryptography.exceptions import InvalidTag, InvalidSignature
-from scripts.crypto_testcases import decrypt, encrypt, generate_keys, generate_secret, verify_certificate, verify_testcases, canonical_json, certificate_passed
+from scripts.crypto_testcases import decrypt, encrypt, generate_keys, generate_secret, verify_certificate, verify_testcases, canonical_json, certificate_passed, embedded_secret
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +73,21 @@ class CryptoTestcasesTests(unittest.TestCase):
             str(self.folder / cli), "--python", sys.executable,
             "--testcases", str(self.encrypted), *key_args, *extra,
         ], cwd=self.folder, capture_output=True, encoding="utf-8", timeout=20)
+
+    def test_embedded_aes_key_without_external_key_file(self):
+        self.encrypted.write_bytes(encrypt(self.data, embedded_secret(ROOT / "validator.cpp")))
+        self.secret.unlink()
+        result = self.run_validator("import sys; print(sum(map(int, sys.stdin.read().split())))", "--secret-key=")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.secret.exists())
+        self.assertTrue((self.folder / "certificate.json").exists())
+
+    def test_missing_explicit_aes_key_does_not_fall_back(self):
+        self.encrypted.write_bytes(encrypt(self.data, embedded_secret(ROOT / "validator.cpp")))
+        self.secret.unlink()
+        result = self.run_validator("print('MUST NOT EXECUTE')")
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("MUST NOT EXECUTE", result.stdout)
 
     def test_embedded_signing_key(self):
         self.private.unlink()

@@ -19,19 +19,18 @@ Linux 安裝 `libssl-dev nlohmann-json3-dev`，再以 `g++ -std=c++17 -O2 -Wall 
 使用現有的 `testcases/testcases.json` 作為測資來源。
 
 ```powershell
-python scripts/crypto_testcases.py secret-keygen --secret-key keys/secret_key.hex
-python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output testcases/testcases.enc.json --secret-key keys/secret_key.hex
-.\validator.exe --testcases testcases/testcases.enc.json --secret-key keys/secret_key.hex --certificate certificate.json --python python
+python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output testcases/testcases.enc.json --validator-source validator.cpp
+.\validator.exe --testcases testcases/testcases.enc.json --certificate certificate.json --python python
 python scripts/crypto_testcases.py verify --input certificate.json --public-key keys/public_key.pem
 ```
 
-預設使用 validator 內既有的示範 ECDSA 私鑰簽章，對應公鑰為 `keys/public_key.pem`。AES secret key 由檔案載入。keygen 不覆寫既有金鑰；certificate 輸出路徑也必須尚不存在，重跑請使用新檔名或移除舊結果。
+預設使用 validator 內既有的示範 ECDSA 私鑰簽章，對應公鑰為 `keys/public_key.pem`。AES secret key 內嵌在 validator.cpp 的 `EMBEDDED_AES_KEY`，編譯後也會存在 validator.exe 裡；預設不需要外部 key 檔案。keygen 不覆寫既有金鑰；certificate 輸出路徑也必須尚不存在，重跑請使用新檔名或移除舊結果。
 
 自己的 ECDSA 金鑰可另外產生：
 
 ```powershell
 python scripts/crypto_testcases.py keygen --private-key keys/signing_private.pem --public-key keys/signing_public.pem
-.\validator.exe --testcases testcases/testcases.enc.json --secret-key keys/secret_key.hex --private-key keys/signing_private.pem --certificate custom-certificate.json
+.\validator.exe --testcases testcases/testcases.enc.json --private-key keys/signing_private.pem --certificate custom-certificate.json
 python scripts/crypto_testcases.py verify --input custom-certificate.json --public-key keys/signing_public.pem
 ```
 
@@ -40,7 +39,7 @@ python scripts/crypto_testcases.py verify --input custom-certificate.json --publ
 手動解密：
 
 ```powershell
-python scripts/crypto_testcases.py decrypt --input testcases/testcases.enc.json --output testcases/decrypted.json --secret-key keys/secret_key.hex
+python scripts/crypto_testcases.py decrypt --input testcases/testcases.enc.json --output testcases/decrypted.json --validator-source validator.cpp
 ```
 
 ## v4 摘要憑證
@@ -89,3 +88,15 @@ v1／v2 字串 payload 仍使用原始字串 bytes 驗章；v3 物件 payload �
 3. 字串加雙引號，雙引號和反斜線跳脫。控制字元使用 JSON 的 `\b`、`\t`、`\n`、`\f`、`\r`，其餘 U+0000–001F 使用小寫 `\u00xx`；U+007F 及所有非 ASCII 字元也使用小寫 `\uXXXX`，非 BMP 使用 UTF-16 surrogate pair。斜線 `/` 不跳脫。不做 Unicode NFC/NFD 正規化，拒絕孤立 surrogate。
 4. 數字（不含布林）轉為 IEEE-754 binary64。整數限定在 ±9007199254740991 內，拒絕非有限值。正負零都輸出 `0`；其餘數字以科學記號輸出，小數點後固定 16 位（17 位有效數字，round-to-nearest/ties-to-even），指數以小寫 `e` 連接十進位整數，省略正號與前導零。例如 1 與 1.0 都是 `1.0000000000000000e0`，0.125 是 `1.2500000000000000e-1`。C++ 使用 classic locale，避免小數點受系統語系影響。
 5. 將上述結果編成 UTF-8，不加 BOM。兩端簽章／驗章均使用這份 bytes。數字與字串的規則只影響簽章輸入，輸出檔仍保留正常 JSON 型別和可讀縮排。
+
+## 內嵌 AES key
+
+目前 AES key 與 ECDSA 簽章私鑰都內嵌在 validator.cpp，編譯後成為執行檔的一部分。原本的 `keys/secret_key.hex` 已移除。預設執行：
+
+```powershell
+.\validator.exe --testcases testcases/testcases.enc.json --python python
+```
+
+加密工具使用 `--validator-source validator.cpp` 讀取同一把內嵌 AES key，所以更新測資不必重建外部 key 檔。CI 也使用此流程。`--secret-key` 仍可選填作為測試／自訂 key 的覆寫參數，明確指定但不存在的檔案會報錯，不會自動回退到內嵌 key。
+
+這是明文內嵌，並非隱藏金鑰；AES 十六進位字串與 ECDSA PEM 私鑰都能從原始碼或執行檔取得。變更內嵌 AES key 後，需重新編譯並重新加密測資。

@@ -81,7 +81,7 @@ Windows 預設使用 PATH 中的 `python`，Linux 使用 `python3`；可用 `--p
 
 ```powershell
 # 先依加密測資說明產生 AES key 與密文，再逐筆驗證全部測資。
-.\validator.exe --testcases testcases/testcases.enc.json --secret-key keys/secret_key.hex --python python
+.\validator.exe --testcases testcases/testcases.enc.json --python python
 ```
 
 請直接修改 JSON 維護測資；原本 01～12 的 24 個文字檔已移除。修改後依[加密測資說明](docs/encrypted-testcases.md)重新產生密文。
