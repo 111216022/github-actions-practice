@@ -1,6 +1,7 @@
 import json
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -95,6 +96,26 @@ class CryptoTestcasesTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = verify_certificate((self.folder / "certificate.json").read_bytes(), (ROOT / "keys/public_key.pem").read_bytes())
         self.assertTrue(payload["passed"])
+
+    def test_binary_does_not_contain_plaintext_embedded_keys(self):
+        from cryptography.hazmat.primitives import serialization
+
+        cli = ROOT / ("validator.exe" if os.name == "nt" else "validator")
+        binary = cli.read_bytes()
+        secret = embedded_secret(ROOT / "validator.cpp")
+        self.assertTrue(secret not in binary, "AES hex key found in binary")
+        self.assertTrue(bytes.fromhex(secret.decode("ascii")) not in binary, "Raw AES key found in binary")
+        source = (ROOT / "validator.cpp").read_text(encoding="utf-8")
+        shares = []
+        for suffix in ("DATA", "MASK"):
+            body = re.search(rf"EMBEDDED_PRIVATE_KEY_{suffix}\[\] = \{{([^}}]+)\}};", source).group(1)
+            shares.append(bytes(int(t.strip(), 16) for t in body.strip().rstrip(",").split(",")))
+        pem = bytes(a ^ b for a, b in zip(*shares))
+        self.assertTrue(pem not in binary, "Private PEM found in binary")
+        for line in pem.splitlines()[1:-1]:
+            self.assertTrue(line not in binary, "Private PEM body found in binary")
+        key = serialization.load_pem_private_key(pem, password=None)
+        self.assertTrue(key.private_numbers().private_value.to_bytes(32, "big") not in binary, "Private scalar found in binary")
 
     def test_only_all_passed_results_are_signed_and_reject_tampering(self):
         for script, passed in (("print(5)", False), ("import sys; print(sum(map(int, sys.stdin.read().split())))", True)):

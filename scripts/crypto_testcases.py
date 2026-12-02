@@ -44,10 +44,22 @@ def aes_key(data):
 
 
 def embedded_secret(source):
-    matches = re.findall(r'constexpr char EMBEDDED_AES_KEY\[\] = "([0-9a-fA-F]{64})";', source.read_text(encoding="utf-8"))
-    if len(matches) != 1:
-        raise ValueError("Expected exactly one EMBEDDED_AES_KEY in validator source")
-    return matches[0].encode("ascii")
+    text = source.read_text(encoding="utf-8")
+    shares = []
+    for suffix in ("DATA", "MASK"):
+        matches = re.findall(
+            rf'static const volatile unsigned char EMBEDDED_AES_KEY_{suffix}\[\] = \{{([^}}]+)\}};',
+            text,
+        )
+        if len(matches) != 1:
+            raise ValueError(f"Expected exactly one EMBEDDED_AES_KEY_{suffix} in validator source")
+        tokens = matches[0].strip().rstrip(",").split(",")
+        if len(tokens) != 64 or any(not re.fullmatch(r"\s*0x[0-9a-fA-F]{2}\s*", t) for t in tokens):
+            raise ValueError("Invalid embedded AES key share")
+        shares.append(bytes(int(t.strip(), 16) for t in tokens))
+    secret = bytes(a ^ b for a, b in zip(*shares))
+    aes_key(secret)  # Validate the decoded format before encryption.
+    return secret
 
 
 def generate_secret(path):
