@@ -1,9 +1,7 @@
 // C++17 CLI：執行同目錄的 hello.py，保留輸出、逾時與嚴格比對結果。
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -20,10 +18,6 @@
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
-#include <shellapi.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "shell32.lib")
-#endif
 #else
 #include <cerrno>
 #include <csignal>
@@ -67,28 +61,6 @@ std::string normalize_output(const std::string& text) {
     }
     if (!result.empty() && result.back() == '\n') result.pop_back();
     return result;
-}
-
-fs::path expand_home(const std::string& value) {
-    if (value == "~" || value.rfind("~/", 0) == 0 || value.rfind("~\\", 0) == 0) {
-#ifdef _WIN32
-        const char* home = std::getenv("USERPROFILE");
-#else
-        const char* home = std::getenv("HOME");
-#endif
-        if (home) return fs::u8path(home) / fs::u8path(value.size() > 2 ? value.substr(2) : "");
-    }
-    return fs::u8path(value);
-}
-
-std::string read_test_file(const fs::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("無法讀取檔案：" + path.u8string());
-    std::string text((std::istreambuf_iterator<char>(file)), {});
-    if (file.bad()) throw std::runtime_error("無法讀取檔案：" + path.u8string());
-    if (text.compare(0, 3, "\xef\xbb\xbf") == 0) text.erase(0, 3);
-    if (!valid_utf8(text)) throw std::runtime_error("無法讀取檔案（測資須為 UTF-8）");
-    return text;
 }
 
 // 使用匿名暫存檔重導標準串流，避免大量輸入或輸出塞滿管線而死鎖。
@@ -348,104 +320,38 @@ struct KeyCleanup {
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
-    // Windows 的窄字元 argv 可能無法表示中文路徑，從原始 Unicode 命令列轉為 UTF-8。
-    int wide_count = 0;
-    wchar_t** wide_args = CommandLineToArgvW(GetCommandLineW(), &wide_count);
-    if (!wide_args) { std::cerr << "無法讀取命令列\n"; return 2; }
-    std::vector<std::string> arguments;
-    for (int i = 0; i < wide_count; ++i) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, wide_args[i], -1, nullptr, 0, nullptr, nullptr);
-        std::string value(n, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, wide_args[i], -1, value.data(), n, nullptr, nullptr);
-        value.pop_back();
-        arguments.push_back(value);
+#endif
+    if (argc != 1) {
+        std::cerr << "error: validator does not accept command-line arguments. Run it without arguments.\n";
+        return 2;
     }
-    LocalFree(wide_args);
-    std::vector<char*> argument_pointers;
-    for (auto& argument : arguments) argument_pointers.push_back(argument.data());
-    argc = wide_count;
-    argv = argument_pointers.data();
-#endif
-    std::string input_path, expected_path, testcases_path, private_key_path, secret_key_path, certificate_path;
 #ifdef _WIN32
-    std::string python = "python";
+    const std::string python = "python";
 #else
-    std::string python = "python3";
+    const std::string python = "python3";
 #endif
-    double timeout = 5;
+    constexpr double timeout = 5;
     std::vector<TestCase> cases;
-    fs::path script;
+    fs::path script, certificate_path;
     std::string source_code, source_hash, tests_hash;
     size_t passed_count = 0;
     try {
-        for (int i = 1; i < argc; ++i) {
-            std::string option = argv[i];
-            if (option == "--help" || option == "-h") {
-                std::cout << "validator --input FILE --expected FILE [--timeout SECONDS] [--python EXECUTABLE]\n"
-                             "validator --testcases FILE.enc [--secret-key KEY.hex] [--certificate FILE.json] [--private-key SIGNING.pem] [--timeout SECONDS] [--python EXECUTABLE]\n"
-                             "Embedded AES key decrypts testcases by default; ECDSA private key signs certificates (embedded demo key by default).\n"
-                             "執行同目錄的 hello.py；預設時間上限為 5 秒。\n";
-                return 0;
-            }
-            auto equal = option.find('=');
-            std::string value;
-            if (equal != std::string::npos) { value = option.substr(equal + 1); option.resize(equal); }
-            else if (i + 1 < argc) value = argv[++i];
-            else throw std::runtime_error("缺少參數值：" + option);
-            if (option == "--input") input_path = value;
-            else if (option == "--expected") expected_path = value;
-            else if (option == "--testcases") testcases_path = value;
-            else if (option == "--secret-key") secret_key_path = value;
-            else if (option == "--certificate") certificate_path = value;
-            else if (option == "--private-key") private_key_path = value;
-            else if (option == "--python") python = value;
-            else if (option == "--timeout") {
-                size_t used = 0;
-                try { timeout = std::stod(value, &used); }
-                catch (...) { throw std::runtime_error("時間上限必須是大於 0 的有限秒數"); }
-                if (used != value.size() || !std::isfinite(timeout) || timeout <= 0)
-                    throw std::runtime_error("時間上限必須是大於 0 的有限秒數");
-            } else throw std::runtime_error("未知參數：" + option);
-        }
-        if (testcases_path.empty()) {
-            if (input_path.empty() || expected_path.empty() || !secret_key_path.empty())
-                throw std::runtime_error("必須指定 --input 與 --expected，或 --testcases");
-        } else if (!input_path.empty() || !expected_path.empty()) {
-            throw std::runtime_error("--testcases 不能混用 --input / --expected");
-        }
-        if (!private_key_path.empty() && certificate_path.empty())
-            throw std::runtime_error("--private-key requires --certificate");
-        if (!certificate_path.empty()) {
-            auto target = fs::weakly_canonical(expand_home(certificate_path));
-            for (const auto& source : {input_path, expected_path, testcases_path, secret_key_path, private_key_path})
-                if (!source.empty() && target == fs::weakly_canonical(expand_home(source)))
-                    throw std::runtime_error("Certificate must not overwrite input or key files");
-            if (fs::exists(target)) throw std::runtime_error("Certificate output already exists");
-        }
-        // 含目錄的 Python 路徑須在切換子程序工作目錄前解析。
-        if (fs::u8path(python).has_parent_path()) python = fs::absolute(fs::u8path(python)).u8string();
-        script = executable_path(argv[0]).parent_path() / "hello.py";
-        if (!fs::is_regular_file(script)) throw std::runtime_error("找不到要驗證的 hello.py：" + script.u8string());
-        if (!certificate_path.empty()) {
-            auto bytes = testcase_crypto::read_binary(script);
-            source_code.assign(bytes.begin(), bytes.end());
-            if (!valid_utf8(source_code)) throw std::runtime_error("Certificate source must be UTF-8");
-            source_hash = testcase_crypto::sha256(source_code);
-        }
-        if (testcases_path.empty()) {
-            cases.push_back({"", read_test_file(expand_home(input_path)), read_test_file(expand_home(expected_path))});
-            const auto& item = cases.front();
-            auto plain = testcase_crypto::canonical_json(nlohmann::json::array({
-                {{"id", item.id}, {"input", item.input}, {"expected", item.expected}}}));
-            tests_hash = testcase_crypto::sha256(plain);
-        } else {
-            auto encrypted = testcase_crypto::read_binary(expand_home(testcases_path));
-            auto secret = secret_key_path.empty() ? decode_embedded_key(EMBEDDED_AES_KEY_DATA, EMBEDDED_AES_KEY_MASK) : read_test_file(expand_home(secret_key_path));
-            KeyCleanup secret_cleanup(secret);
-            auto plain = testcase_crypto::decrypt(encrypted, secret);
-            cases = testcase_crypto::parse(plain);
-            tests_hash = testcase_crypto::sha256(plain);
-        }
+        const auto executable_directory = executable_path(argv[0]).parent_path();
+        const auto testcases_path = executable_directory / "testcases.json.enc";
+        script = executable_directory / "hello.py";
+        certificate_path = executable_directory / "certificate.json";
+        if (!fs::is_regular_file(script))
+            throw std::runtime_error("Cannot find hello.py: " + script.u8string());
+        auto bytes = testcase_crypto::read_binary(script);
+        source_code.assign(bytes.begin(), bytes.end());
+        if (!valid_utf8(source_code)) throw std::runtime_error("Certificate source must be UTF-8");
+        source_hash = testcase_crypto::sha256(source_code);
+        auto encrypted = testcase_crypto::read_binary(testcases_path);
+        auto secret = decode_embedded_key(EMBEDDED_AES_KEY_DATA, EMBEDDED_AES_KEY_MASK);
+        KeyCleanup secret_cleanup(secret);
+        auto plain = testcase_crypto::decrypt(encrypted, secret);
+        cases = testcase_crypto::parse(plain);
+        tests_hash = testcase_crypto::sha256(plain);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n'; return 2;
     }
@@ -487,27 +393,26 @@ int main(int argc, char** argv) {
         }
     }
     const auto runtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - evaluation_start).count();
-    if (!certificate_path.empty() && status != 0) {
+    if (status != 0) {
         std::cout << "Certificate skipped: not all testcases passed.\n";
     }
-    if (!certificate_path.empty() && status == 0) {
+    if (status == 0) {
         try {
             auto final_bytes = testcase_crypto::read_binary(script);
             if (std::string(final_bytes.begin(), final_bytes.end()) != source_code)
                 throw std::runtime_error("Source changed during validation; certificate not created");
-            std::string signing_key = private_key_path.empty() ? decode_embedded_key(EMBEDDED_PRIVATE_KEY_DATA, EMBEDDED_PRIVATE_KEY_MASK) :
-                                      read_test_file(expand_home(private_key_path));
+            auto signing_key = decode_embedded_key(EMBEDDED_PRIVATE_KEY_DATA, EMBEDDED_PRIVATE_KEY_MASK);
             KeyCleanup signing_cleanup(signing_key);
             nlohmann::json payload = {
                 {"algorithm", "ECDSA-P256-SHA256"}, {"format", "validator-certificate-v4"},
                 {"passed", passed_count}, {"runtime_ns", runtime_ns}, {"source_code", source_code},
                 {"source_file", script.filename().u8string()}, {"tests_sha256", tests_hash}, {"total", cases.size()}};
             nlohmann::json envelope = {{"payload", payload}, {"signature", testcase_crypto::sign(testcase_crypto::canonical_json(payload), signing_key)}};
-            std::ofstream output(expand_home(certificate_path), std::ios::binary);
+            std::ofstream output(certificate_path, std::ios::binary | std::ios::trunc);
             output << envelope.dump(2) << '\n';
             output.close();
             if (!output) throw std::runtime_error("Cannot write certificate");
-            std::cout << "Certificate written: " << fs::absolute(expand_home(certificate_path)).u8string() << '\n';
+            std::cout << "Certificate written: " << fs::absolute(certificate_path).u8string() << '\n';
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n'; return 2;
         }

@@ -1,7 +1,7 @@
 # github-actions-practice
 Practice project for learning GitHub Actions
 
-AES 對稱加密測資、validator 的 `--testcases` 用法與 ECDSA 結果簽章，請看 [加密測資說明](docs/encrypted-testcases.md)。
+AES 對稱加密測資、validator 的預設測資與 ECDSA 結果簽章，請看 [加密測資說明](docs/encrypted-testcases.md)。
 
 ## 逐行註解閱讀方式
 
@@ -16,9 +16,9 @@ Markdown 的 `#` 是標題、三個反引號包住的是程式區塊，文件本
 [GitHub Actions](.github/workflows/hello.yml) 與 [C++ 範例](examples/sum.cpp)。
 所有 `.txt` 都是純資料；各檔案每一行的內容與用途整理在 [測資逐行說明](docs/test-data-lines.md)。
 
-## Validator：CLI 單筆測資驗證工具
+## Validator：加密測資驗證工具
 
-從輸入測資檔案讀取內容，固定執行專案內的 `hello.py`，再與預期輸出檔案自動比對。
+從執行檔旁的 `testcases.json.enc` 讀取全部測資，逐筆執行同目錄的 `hello.py`，再與預期輸出自動比對。全部通過後，自動產生同目錄的 `certificate.json`。
 結果直接顯示在終端機，不需要 GUI 或互動操作。
 需要支援 C++17 的編譯器，以及 Python 3.9 以上（用來執行受測的 hello.py）。
 編譯還需要 OpenSSL 3 的開發套件與 nlohmann/json 標頭；解密與 JSON 解析直接在 C++ 中完成。
@@ -47,32 +47,17 @@ MSVC 需另備相容的 OpenSSL 與 JSON 開發套件、設定 include/lib 路�
 使用者將解答寫在 [hello.py](hello.py)，從標準輸入讀取測資，只印出答案。
 目前提供兩數相加的範例，使用 `sys.stdin.read().split()`，支援空格或分行輸入。
 
-在專案資料夾執行，指定輸入測資與正確答案檔案：
+將 `testcases.json.enc` 放在 `validator.exe` 與 `hello.py` 同一個資料夾，直接執行即可驗證全部測資：
 
 ```powershell
-# 執行驗證工具；--input 指定輸入檔，--expected 指定答案檔；這兩個檔案需先自行準備。
-.\validator.exe --input ".\input.txt" --expected ".\output.txt"
+.\validator.exe
 ```
 
-- `--input`：輸入測資檔案，內容會自動傳給程式的標準輸入（stdin）。
-- `--expected`：輸出測資檔案，也就是正確答案，用來比對程式的標準輸出（stdout）。
-- `--timeout`：選填，執行時間上限，單位為秒，預設為 5。
+validator 不接受命令列參數；傳入任何參數都會以代碼 2 結束。測資、解答與憑證路徑固定以執行檔所在目錄為準，即使從其他工作目錄啟動也一樣。
 
-路徑相對於下指令時所在的資料夾，也可以使用絕對路徑；路徑含空格時請加引號。
-每次執行都會重新讀取檔案，不需要將測資貼進程式碼。
-驗證目標固定為 validator 執行檔同一個資料夾的 `hello.py`。
-Windows 預設使用 PATH 中的 `python`，Linux 使用 `python3`；可用 `--python` 指定 Python 執行檔路徑。
+每次執行都會重新讀取測資，每筆測資固定限時 5 秒。Windows 使用 PATH 中的 `python`，Linux 使用 `python3`；請先確認對應指令可執行。
 
-例如使用專案內的加法測資：
-
-```powershell
-# 使用 examples 內附的測資與答案，並把解答程式的時間上限設成 3 秒。
-.\validator.exe --input ".\examples\input.txt" --expected ".\examples\expected.txt" --timeout 3
-```
-
-[examples/input.txt](examples/input.txt) 內容為 `2 3`；
-[examples/expected.txt](examples/expected.txt) 的正確答案為 `5`。
-專案中的 `hello.py` 已提供對應解答，可以直接執行上面的指令。
+解密與簽章固定使用內嵌金鑰。全部通過後產生 `certificate.json`，同名憑證已存在時直接覆寫。測資未全部通過時不更新憑證，既有檔案仍是上次成功的結果。
 
 ### 已附測資
 
@@ -80,8 +65,8 @@ Windows 預設使用 PATH 中的 `python`，Linux 使用 `python3`；可用 `--p
 涵蓋正數、零、負數、正負混合、相消、大數、32 位元整數邊界、分行與空白格式。
 
 ```powershell
-# 先依加密測資說明產生 AES key 與密文，再逐筆驗證全部測資。
-.\validator.exe --testcases testcases/testcases.enc.json --python python
+# 先依加密測資說明將密文產生在執行檔旁，再逐筆驗證全部測資。
+.\validator.exe
 ```
 
 請直接修改 JSON 維護測資；原本 01～12 的 24 個文字檔已移除。修改後依[加密測資說明](docs/encrypted-testcases.md)重新產生密文。
@@ -99,7 +84,7 @@ Windows 預設使用 PATH 中的 `python`，Linux 使用 `python3`；可用 `--p
                                                    └─ 任一 FAIL → 紅叉
 ```
 
-Workflow 會編譯 C++17 Validator、準備 Python 3.12 並執行整合測試，再從 `testcases/testcases.json` 產生當次使用的 AES key 與密文，交給 validator 驗證。
+Workflow 會編譯 C++17 Validator、準備 Python 3.12 並執行整合測試，再用內嵌 AES key 將 `testcases/testcases.json` 加密為根目錄的 `testcases.json.enc`，直接執行 validator 驗證並在全部通過後產生憑證。
 目前共 12 組；日後直接在 JSON 新增測資並推送，即會自動納入驗證。CI 不需要本機私密金鑰。
 每組解答最多執行 5 秒，失敗後仍會繼續驗證其餘測資。
 答案錯誤、程式異常、逾時、JSON 格式錯誤或完全沒有測資，都會讓驗證步驟失敗。
@@ -107,15 +92,6 @@ Workflow 會編譯 C++17 Validator、準備 Python 3.12 並執行整合測試，
 推送後，到 GitHub 儲存庫的 **Actions → Validate hello.py → 該次執行 → run-python → Run validator**，
 執行紀錄中可查看各筆測資的 PASS／FAIL；失敗時會顯示原因及相關輸出。
 GitHub 依步驟的結束代碼判定成功或失敗（[官方說明](https://docs.github.com/en/actions/how-tos/create-and-publish-actions/set-exit-codes)）。
-
-### 參數說明
-
-查看完整參數：
-
-```powershell
-# 顯示可用參數與預設值，顯示完就結束，不會執行 hello.py。
-.\validator.exe --help
-```
 
 ### CLI 結果
 
@@ -135,17 +111,17 @@ PASS：通過：實際輸出與預期輸出相符。
 
 | Validator 結束代碼 | 意義 |
 | --- | --- |
-| 0 | 答案相符，且程式正常結束 |
+| 0 | 全部答案相符，且憑證成功產生 |
 | 1 | 答案不符、執行失敗、逾時或程式輸出編碼無效 |
-| 2 | 參數錯誤、指定檔案不存在，或測資無法讀取 |
+| 2 | 傳入參數、必要檔案不存在、測資無法讀取，或憑證產生失敗 |
 
 PowerShell 可使用 `$LASTEXITCODE` 取得結束代碼。
 自動化腳本或 GitHub Actions 也可以根據非 0 結束代碼判定失敗。
 
 ### 執行方式與比對規則
 
-- 一次驗證一組輸入與預期輸出檔案，`hello.py` 可用 `input()` 或 `sys.stdin` 讀取資料，以 `print()` 輸出答案。
-- 測資檔案須為 UTF-8，接受含 BOM 的檔案；讀取時移除檔案開頭的 BOM。
+- 逐筆驗證加密檔內的輸入與預期輸出，`hello.py` 可用 `input()` 或 `sys.stdin` 讀取資料，以 `print()` 輸出答案。
+- 加密前的測資 JSON 須為 UTF-8，接受含 BOM 的 JSON。
 - 輸入保留原有換行與空白，以 UTF-8 傳入；不自動補換行，送完後關閉標準輸入，程式可以讀到 EOF。
 - `hello.py` 以獨立的 Python 行程執行，啟用 UTF-8 模式，工作目錄為它所在的專案資料夾。
 - 逾時會停止啟動的程式，並顯示已擷取的輸出。
@@ -154,12 +130,12 @@ PowerShell 可使用 `$LASTEXITCODE` 取得結束代碼。
 - stderr 另外列出，不參與答案比對。程式結束代碼非 0 時視為執行失敗。
 
 本版直接在本機執行程式，沒有沙箱隔離；請執行你信任的程式碼。
-目前不支援要求程式自行開啟指定檔案的輸入／輸出方式、互動式對話、批次測資或子行程管理。
+目前不支援要求程式自行開啟指定檔案的輸入／輸出方式、互動式對話或子行程管理。
 
 ### 程式結構與測試
 
 - `hello.py`：使用者撰寫的解答，目前為兩數相加範例。
-- `validator.cpp`：CLI 參數、測資檔案讀取、子程序執行、逾時控制、答案比對與結果顯示。
+- `validator.cpp`：固定路徑的測資解密、子程序執行、逾時控制、答案比對與憑證簽章。
 - `tests/test_validator_cli.py`：透過 CLI 實際執行程式的整合測試。
 
 先編譯 Validator，再執行測試：

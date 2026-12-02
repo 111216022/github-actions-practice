@@ -26,12 +26,13 @@ class CryptoTestcasesTests(unittest.TestCase):
         self.public = self.folder / "public.pem"
         generate_keys(self.private, self.public)
         self.secret = self.folder / "secret.hex"
-        generate_secret(self.secret)
+        self.secret.write_bytes(embedded_secret(ROOT / "validator.cpp"))
+        self.validator_public = ROOT / "keys/public_key.pem"
         self.data = json.dumps([
             {"id": "空白", "input": "  2\t3\r\n", "expected": "5\n"},
             {"id": "zero", "input": "0 0\n", "expected": "0\n"},
         ], ensure_ascii=False).encode("utf-8")
-        self.encrypted = self.folder / "測資.json.enc"
+        self.encrypted = self.folder / "testcases.json.enc"
         self.encrypted.write_bytes(encrypt(self.data, self.secret.read_bytes()))
 
     def test_roundtrip_preserves_bytes_and_randomizes_ciphertext(self):
@@ -62,37 +63,57 @@ class CryptoTestcasesTests(unittest.TestCase):
             generate_keys(self.private, self.public)
         self.assertEqual(self.private.read_bytes(), original)
 
-    def run_validator(self, script="import sys; print(sum(map(int, sys.stdin.read().split())))", *extra, embedded=False):
+    def run_validator(self, script="import sys; print(sum(map(int, sys.stdin.read().split())))"):
         cli = "validator.exe" if os.name == "nt" else "validator"
         shutil.copy2(ROOT / cli, self.folder / cli)
         (self.folder / "hello.py").write_text(script, encoding="utf-8")
-        key_args = ["--secret-key", str(self.secret), "--certificate", str(self.folder / "certificate.json")]
-        if not embedded:
-            key_args += ["--private-key", str(self.private)]
         (self.folder / "certificate.json").unlink(missing_ok=True)
-        return subprocess.run([
-            str(self.folder / cli), "--python", sys.executable,
-            "--testcases", str(self.encrypted), *key_args, *extra,
-        ], cwd=self.folder, capture_output=True, encoding="utf-8", timeout=20)
+        return subprocess.run(
+            [str(self.folder / cli)], cwd=self.folder,
+            capture_output=True, encoding="utf-8", timeout=20,
+        )
+
+    def run_default_validator(self, *extra, include_testcases=True):
+        project = self.folder / "預設測資 project"
+        project.mkdir()
+        cli = "validator.exe" if os.name == "nt" else "validator"
+        shutil.copy2(ROOT / cli, project / cli)
+        (project / "hello.py").write_text(
+            "import sys; print(sum(map(int, sys.stdin.read().split())))", encoding="utf-8",
+        )
+        if include_testcases:
+            (project / "testcases.json.enc").write_bytes(
+                encrypt(self.data, embedded_secret(ROOT / "validator.cpp")),
+            )
+        # 工作目錄故意放置無效同名檔，確認預設來源是執行檔目錄。
+        (self.folder / "testcases.json.enc").write_bytes(b"wrong file")
+        return subprocess.run(
+            [str(project / cli), *extra], cwd=self.folder,
+            capture_output=True, encoding="utf-8", timeout=20,
+        )
+
+    def test_no_arguments_reads_encrypted_testcases_next_to_executable(self):
+        result = self.run_default_validator()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("PASS"), 2)
+
+    def test_missing_default_testcases_is_usage_error(self):
+        result = self.run_default_validator(include_testcases=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("testcases.json.enc", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
 
     def test_embedded_aes_key_without_external_key_file(self):
         self.encrypted.write_bytes(encrypt(self.data, embedded_secret(ROOT / "validator.cpp")))
         self.secret.unlink()
-        result = self.run_validator("import sys; print(sum(map(int, sys.stdin.read().split())))", "--secret-key=")
+        result = self.run_validator()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.secret.exists())
         self.assertTrue((self.folder / "certificate.json").exists())
 
-    def test_missing_explicit_aes_key_does_not_fall_back(self):
-        self.encrypted.write_bytes(encrypt(self.data, embedded_secret(ROOT / "validator.cpp")))
-        self.secret.unlink()
-        result = self.run_validator("print('MUST NOT EXECUTE')")
-        self.assertEqual(result.returncode, 2)
-        self.assertNotIn("MUST NOT EXECUTE", result.stdout)
-
     def test_embedded_signing_key(self):
         self.private.unlink()
-        result = self.run_validator(embedded=True)
+        result = self.run_validator()
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = verify_certificate((self.folder / "certificate.json").read_bytes(), (ROOT / "keys/public_key.pem").read_bytes())
         self.assertTrue(payload["passed"])
@@ -127,12 +148,12 @@ class CryptoTestcasesTests(unittest.TestCase):
                 continue
             self.assertIn(str(self.folder / "certificate.json"), result.stdout)
             data = (self.folder / "certificate.json").read_bytes()
-            payload = verify_certificate(data, self.public.read_bytes())
+            payload = verify_certificate(data, self.validator_public.read_bytes())
             self.assertEqual(certificate_passed(payload), passed)
             envelope = json.loads(data)
             envelope["payload"]["passed"] = False
             with self.assertRaises(InvalidSignature):
-                verify_certificate(json.dumps(envelope), self.public.read_bytes())
+                verify_certificate(json.dumps(envelope), self.validator_public.read_bytes())
             other = self.folder / ("other" + str(passed) + ".pem")
             generate_keys(other, other.with_suffix(".pub"))
             with self.assertRaises(InvalidSignature):
@@ -143,7 +164,7 @@ class CryptoTestcasesTests(unittest.TestCase):
         result = self.run_validator(script)
         self.assertEqual(result.returncode, 0, result.stderr)
         data = (self.folder / "certificate.json").read_bytes()
-        payload = verify_certificate(data, self.public.read_bytes())
+        payload = verify_certificate(data, self.validator_public.read_bytes())
         source = (self.folder / "hello.py").read_bytes()
         self.assertEqual(payload["format"], "validator-certificate-v4")
         self.assertEqual(payload["source_code"].encode("utf-8"), source)
@@ -161,7 +182,7 @@ class CryptoTestcasesTests(unittest.TestCase):
                 altered[field] = value
                 envelope["payload"] = altered
                 with self.assertRaises(InvalidSignature):
-                    verify_certificate(json.dumps(envelope), self.public.read_bytes())
+                    verify_certificate(json.dumps(envelope), self.validator_public.read_bytes())
 
     def test_source_change_between_cases_prevents_certificate(self):
         script = ("from pathlib import Path; import sys; "
@@ -193,12 +214,12 @@ class CryptoTestcasesTests(unittest.TestCase):
     def verify_cli(self, *extra):
         return subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/crypto_testcases.py"),
             "verify", "--input", str(self.folder / "certificate.json"),
-            "--public-key", str(self.public), *extra], capture_output=True, encoding="utf-8")
+            "--public-key", str(self.validator_public), *extra], capture_output=True, encoding="utf-8")
 
     def test_testcase_hash_matches_and_detects_changes(self):
         self.assertEqual(self.run_validator().returncode, 0)
         data = (self.folder / "certificate.json").read_bytes()
-        payload = verify_certificate(data, self.public.read_bytes())
+        payload = verify_certificate(data, self.validator_public.read_bytes())
         self.assertEqual(payload["tests_sha256"], hashlib.sha256(self.data).hexdigest())
         plain = self.folder / "plain.json"
         plain.write_bytes(self.data)
@@ -225,7 +246,7 @@ class CryptoTestcasesTests(unittest.TestCase):
                   "print(sum(map(int, sys.stdin.read().split())))")
         result = self.run_validator(script)
         self.assertEqual(result.returncode, 0, result.stderr)
-        payload = verify_certificate((self.folder / "certificate.json").read_bytes(), self.public.read_bytes())
+        payload = verify_certificate((self.folder / "certificate.json").read_bytes(), self.validator_public.read_bytes())
         self.assertEqual(payload["tests_sha256"], hashlib.sha256(self.data).hexdigest())
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             verify_testcases(payload, self.encrypted)
@@ -233,25 +254,6 @@ class CryptoTestcasesTests(unittest.TestCase):
     def test_legacy_certificate_cannot_claim_testcase_match(self):
         with self.assertRaisesRegex(ValueError, "no valid tests_sha256"):
             verify_testcases({"format": "validator-certificate-v2"}, self.encrypted)
-
-    def test_plaintext_pair_hash(self):
-        self.assertEqual(self.run_validator().returncode, 0)
-        certificate = self.folder / "certificate.json"
-        certificate.unlink()
-        inp, expected = self.folder / "input.txt", self.folder / "expected.txt"
-        inp.write_bytes(b"\xef\xbb\xbf2 3\r\n")
-        expected.write_bytes(b"5\r\n")
-        cli = self.folder / ("validator.exe" if os.name == "nt" else "validator")
-        result = subprocess.run([str(cli), "--input", str(inp), "--expected", str(expected),
-            "--python", sys.executable, "--certificate", str(certificate), "--private-key", str(self.private)],
-            capture_output=True, encoding="utf-8")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.verify_cli("--test-input", str(inp), "--test-expected", str(expected))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        expected.write_bytes(b"6\r\n")
-        result = self.verify_cli("--test-input", str(inp), "--test-expected", str(expected))
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("SHA-256 mismatch", result.stderr)
 
     def test_v3_reindent_and_key_order_do_not_change_signature(self):
         self.assertEqual(self.run_validator().returncode, 0)
@@ -261,10 +263,10 @@ class CryptoTestcasesTests(unittest.TestCase):
         envelope["payload"] = dict(reversed(list(envelope["payload"].items())))
         for indent in (None, 4, "\t"):
             reformatted = json.dumps(envelope, indent=indent, ensure_ascii=True)
-            self.assertTrue(verify_certificate(reformatted, self.public.read_bytes())["passed"])
+            self.assertTrue(verify_certificate(reformatted, self.validator_public.read_bytes())["passed"])
         envelope["payload"]["passed"] = False
         with self.assertRaises(InvalidSignature):
-            verify_certificate(json.dumps(envelope), self.public.read_bytes())
+            verify_certificate(json.dumps(envelope), self.validator_public.read_bytes())
 
     def test_legacy_v2_string_signature_still_verifies(self):
         from cryptography.hazmat.primitives import hashes, serialization
@@ -289,17 +291,7 @@ class CryptoTestcasesTests(unittest.TestCase):
         payload = verify_certificate(json.dumps(envelope), self.public.read_bytes())
         self.assertFalse(certificate_passed(payload))
         (self.folder / "certificate.json").write_text(json.dumps(envelope))
-        self.assertIn("result: FAIL", self.verify_cli().stdout)
-
-    def test_explicit_missing_signing_key_does_not_fall_back(self):
-        self.private.unlink()
-        self.assertEqual(self.run_validator().returncode, 2)
-
-    def test_failure_does_not_load_signing_key(self):
-        self.private.unlink()
-        result = self.run_validator("print(0)")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertFalse((self.folder / "certificate.json").exists())
+        self.assertIn("result: FAIL", self.verify_cli("--public-key", str(self.public)).stdout)
 
     def test_runtime_error_does_not_create_certificate(self):
         result = self.run_validator("raise RuntimeError('broken')")
@@ -307,7 +299,7 @@ class CryptoTestcasesTests(unittest.TestCase):
         self.assertFalse((self.folder / "certificate.json").exists())
 
     def test_native_wrong_aes_key_prevents_execution_and_certificate(self):
-        self.secret.write_text("00" * 32)
+        self.encrypted.write_bytes(encrypt(self.data, b"00" * 32))
         result = self.run_validator("print('MUST NOT EXECUTE')")
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("MUST NOT EXECUTE", result.stdout)
@@ -381,7 +373,7 @@ class CryptoTestcasesTests(unittest.TestCase):
         self.assertIn("Decryption failed", result.stderr)
 
     def test_timeout_applies_to_each_case(self):
-        result = self.run_validator("import time; time.sleep(5)", "--timeout", "0.1")
+        result = self.run_validator("import time; time.sleep(10)")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout.count("FAIL"), 2)
         self.assertFalse((self.folder / "certificate.json").exists())

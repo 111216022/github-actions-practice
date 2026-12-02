@@ -35,8 +35,8 @@ jobs: # 定義工作流程中要執行的工作。
       - name: Prepare encrypted testcases
         shell: bash
         run: |
-          python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output "$RUNNER_TEMP/testcases.enc.json" --validator-source validator.cpp
+          python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output testcases.json.enc --validator-source validator.cpp
 
       - name: Run validator
         shell: bash
-        run: ./validator --testcases "$RUNNER_TEMP/testcases.enc.json" --python python --timeout 5
+        run: ./validator

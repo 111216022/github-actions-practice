@@ -1,10 +1,12 @@
 import os
+import json
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
+
+from scripts.crypto_testcases import encrypt, embedded_secret, verify_certificate
 
 
 
@@ -18,7 +20,7 @@ class ValidatorCliTests(unittest.TestCase):
         self.folder = Path(self.directory.name)
         self.input = self.folder / "input data.txt"
         self.expected = self.folder / "expected output.txt"
-        self.project = self.folder / "project files"
+        self.project = self.folder / "\u4e2d\u6587 project files"
         self.project.mkdir()
         for name in (CLI.name, "hello.py"):
             # 保留 Linux 執行權限；copyfile 只複製內容，會讓 runner 無法啟動 validator。
@@ -28,14 +30,16 @@ class ValidatorCliTests(unittest.TestCase):
         self.expected.write_text("5\n", encoding="utf-8")
 
     def run_cli(self, *extra):
+        encrypted = self.project / "testcases.json.enc"
+        data = json.dumps([{"id": "case", "input": self.input.read_bytes().decode("utf-8-sig"),
+                            "expected": self.expected.read_bytes().decode("utf-8-sig")}]).encode()
+        encrypted.write_bytes(encrypt(data, embedded_secret(CLI.parent / "validator.cpp")))
+        (self.project / "certificate.json").unlink(missing_ok=True)
         return subprocess.run(
-            [str(self.project / CLI.name), "--python", sys.executable,
-             "--input", str(self.input), "--expected", str(self.expected), *extra],
+            [str(self.project / CLI.name), *extra],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            encoding="utf-8", timeout=15,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            cwd=self.folder,
-        )  # 結束上方多行函式呼叫的參數列表。
+            encoding="utf-8", timeout=15, cwd=self.folder,
+        )
 
     def test_pass_reads_files_with_spaces_in_paths(self):
         result = self.run_cli()
@@ -53,17 +57,11 @@ class ValidatorCliTests(unittest.TestCase):
         self.assertIn("\n5\n", result.stdout)
         self.assertIn("\n6\n", result.stdout)
 
-    def test_missing_input_is_usage_error(self):
-        result = self.run_cli("--input", str(self.folder / "missing.txt"))
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("無法讀取檔案", result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-
     def test_missing_hello_is_usage_error(self):
         self.script.rename(self.project / "renamed.py")
         result = self.run_cli()
         self.assertEqual(result.returncode, 2)
-        self.assertIn("找不到要驗證的 hello.py", result.stderr)
+        self.assertIn("Cannot find hello.py", result.stderr)
 
     def test_uses_hello_next_to_validator_instead_of_current_directory(self):
         (self.folder / "hello.py").write_text("raise RuntimeError('wrong script')", encoding="utf-8")
@@ -75,13 +73,6 @@ class ValidatorCliTests(unittest.TestCase):
         result = self.run_cli()
         self.assertEqual(result.returncode, 1)
         self.assertIn("SyntaxError", result.stdout)
-
-    def test_invalid_encoding_is_usage_error(self):
-        self.expected.write_bytes(b"\xff")
-        result = self.run_cli()
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("UTF-8", result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
 
     def test_utf8_bom_files(self):
         self.input.write_text("2 3\n", encoding="utf-8-sig")
@@ -106,13 +97,9 @@ class ValidatorCliTests(unittest.TestCase):
 
     def test_timeout_returns_failure(self):
         self.script.write_text("import time; time.sleep(10)", encoding="utf-8")
-        result = self.run_cli("--timeout", "0.5")
+        result = self.run_cli()
         self.assertEqual(result.returncode, 1)
         self.assertIn("逾時", result.stdout)
-
-    def test_invalid_timeout_is_usage_error(self):
-        result = self.run_cli("--timeout", "nan")
-        self.assertEqual(result.returncode, 2)
 
     def test_hello_reads_utf8_input_and_prints_utf8_output(self):
         self.script.write_text("import sys; print(sys.stdin.read(), end='')", encoding="utf-8")
@@ -138,19 +125,9 @@ class ValidatorCliTests(unittest.TestCase):
 
     def test_timeout_preserves_partial_output(self):
         self.script.write_text("import time; print('started', flush=True); time.sleep(10)", encoding="utf-8")
-        result = self.run_cli("--timeout", "0.5")
+        result = self.run_cli()
         self.assertEqual(result.returncode, 1)
         self.assertIn("started", result.stdout)
-
-    def test_invalid_timeouts(self):
-        for value in ("0", "-1", "inf", "nan", "abc", "1junk"):
-            with self.subTest(value=value):
-                self.assertEqual(self.run_cli("--timeout", value).returncode, 2)
-
-    def test_missing_python(self):
-        result = self.run_cli("--python", str(self.folder / "missing-python"))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("FAIL", result.stdout)
 
     def test_large_streams_do_not_deadlock(self):
         text = "x" * 200000
@@ -170,6 +147,48 @@ class ValidatorCliTests(unittest.TestCase):
         self.input.write_text("2 3\n", encoding="utf-8")
         self.expected.write_text("5\n", encoding="utf-8")
         self.assertEqual(self.run_cli().returncode, 0)
+
+    def test_command_line_arguments_are_rejected_before_execution(self):
+        self.script.write_text("print('MUST NOT EXECUTE')", encoding="utf-8")
+        for args in [("--help",), ("-h",), ("--testcases", "other.enc"),
+                     ("--input", "input.txt", "--expected", "output.txt"),
+                     ("--python", "python"), ("--timeout=1",),
+                     ("--certificate", "result.json"), ("--private-key", "key.pem"),
+                     ("--secret-key", "key.hex"), ("anything",)]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("does not accept command-line arguments", result.stderr)
+                self.assertNotIn("MUST NOT EXECUTE", result.stdout)
+                self.assertFalse((self.project / "certificate.json").exists())
+
+    def test_certificate_is_created_next_to_executable_and_overwritten_on_success(self):
+        (self.folder / "testcases.json.enc").write_bytes(b"wrong testcase file")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        certificate = self.project / "certificate.json"
+        original = certificate.read_bytes()
+        payload = verify_certificate(original, (CLI.parent / "keys/public_key.pem").read_bytes())
+        self.assertEqual(payload["passed"], 1)
+        self.assertEqual(payload["total"], 1)
+        self.assertFalse((self.folder / "certificate.json").exists())
+        self.script.write_text("print(5)\n", encoding="utf-8")
+        certificate.write_bytes(original + b" " * 10000)
+        result = subprocess.run([str(self.project / CLI.name)], cwd=self.folder,
+                                capture_output=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Certificate written", result.stdout)
+        updated = certificate.read_bytes()
+        self.assertLess(len(updated), len(original) + 10000)
+        payload = verify_certificate(updated, (CLI.parent / "keys/public_key.pem").read_bytes())
+        self.assertEqual(payload["source_code"], self.script.read_bytes().decode("utf-8"))
+        self.assertEqual(payload["passed"], 1)
+
+        self.script.write_text("print(6)\n", encoding="utf-8")
+        result = subprocess.run([str(self.project / CLI.name)], cwd=self.folder,
+                                capture_output=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(certificate.read_bytes(), updated)
 
 
 if __name__ == "__main__":

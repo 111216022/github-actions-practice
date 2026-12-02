@@ -16,30 +16,24 @@ Linux 安裝 `libssl-dev nlohmann-json3-dev`，再以 `g++ -std=c++17 -O2 -Wall 
 
 ## 完整流程
 
-使用現有的 `testcases/testcases.json` 作為測資來源。
+使用現有的 `testcases/testcases.json` 作為測資來源，將加密結果 `testcases.json.enc` 放在專案根目錄，與 validator 執行檔及 `hello.py` 放在一起。
+
+直接執行 `.\validator.exe` 會讀取執行檔旁的 `testcases.json.enc` 並執行同目錄的 `hello.py`，不受啟動時工作目錄影響。validator 不接受任何命令列參數；必要檔案不存在或傳入參數時會回報錯誤並以代碼 2 結束。每筆測資固定限時 5 秒；Windows 使用 PATH 中的 `python`，Linux 使用 `python3`。
 
 ```powershell
-python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output testcases/testcases.enc.json --validator-source validator.cpp
-.\validator.exe --testcases testcases/testcases.enc.json --certificate certificate.json --python python
+python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output testcases.json.enc --validator-source validator.cpp
+.\validator.exe
 python scripts/crypto_testcases.py verify --input certificate.json --public-key keys/public_key.pem
 ```
 
-預設使用 validator 內既有的示範 ECDSA 私鑰簽章，對應公鑰為 `keys/public_key.pem`。AES secret key 內嵌在 validator.cpp 的 `EMBEDDED_AES_KEY`，編譯後也會存在 validator.exe 裡；預設不需要外部 key 檔案。keygen 不覆寫既有金鑰；certificate 輸出路徑也必須尚不存在，重跑請使用新檔名或移除舊結果。
+固定使用 validator 內既有的示範 ECDSA 私鑰簽章，對應公鑰為 `keys/public_key.pem`。AES secret key 也內嵌在 validator.cpp，編譯後存在 validator.exe 裡，不讀取外部 key 檔案。全部測資通過後自動產生執行檔旁的 `certificate.json`，同名檔案已存在時直接覆寫。測資未全部通過時不更新憑證，既有檔案仍是上次成功的結果。
 
-自己的 ECDSA 金鑰可另外產生：
-
-```powershell
-python scripts/crypto_testcases.py keygen --private-key keys/signing_private.pem --public-key keys/signing_public.pem
-.\validator.exe --testcases testcases/testcases.enc.json --private-key keys/signing_private.pem --certificate custom-certificate.json
-python scripts/crypto_testcases.py verify --input custom-certificate.json --public-key keys/signing_public.pem
-```
-
-`--private-key` 僅供簽章，必須搭配 `--certificate`；不指定 certificate 時只執行測試。原有 `--input` / `--expected` 模式也可簽署結果。
+Python 加密、解密與驗章工具仍使用各自的參數；移除參數功能的範圍僅限 validator。
 
 手動解密：
 
 ```powershell
-python scripts/crypto_testcases.py decrypt --input testcases/testcases.enc.json --output testcases/decrypted.json --validator-source validator.cpp
+python scripts/crypto_testcases.py decrypt --input testcases.json.enc --output testcases/decrypted.json --validator-source validator.cpp
 ```
 
 ## v4 摘要憑證
@@ -73,11 +67,11 @@ python scripts/crypto_testcases.py verify --input certificate.json --public-key 
 
 未提供測資時只驗章，顯示 `Testcases not checked`。不符時回傳 2 並顯示 `SHA-256 mismatch`。憑證縮排不影響驗章，修改 passed 或任何 payload 內容會驗章失敗。
 
-原有 `--input`／`--expected` 模式會將實際讀入的 UTF-8 文字（移除 BOM、保留換行）組成單筆 JSON 陣列 `[{"id":"","input":"...","expected":"..."}]`，依下方正規化規則序列化成明文 JSON 後計算雜湊。驗證此模式可用 `--test-input input.txt --test-expected expected.txt` 重建相同 JSON。
+舊版單筆明文模式產生的憑證仍可用 Python 驗章工具的 `--test-input input.txt --test-expected expected.txt` 驗證；目前 validator 僅讀取固定的加密測資檔。
 
 v1／v2 字串 payload 仍使用原始字串 bytes 驗章；v3 物件 payload 仍依原正規化規則驗章，保留布林 passed 語意。舊 v2／v3 的 tests_hash_scope 為 encrypted-file-v1 時，仍須提供當初的密文；不會套用 v4 的明文規則。沒有 tests_sha256 的舊憑證只能驗章。
 
-產生檔案仍須指定 `--certificate certificate.json`，輸出位置相對於終端機目前目錄。同名檔案已存在會拒絕覆寫，重跑請移走舊檔或另選輸出檔名。GitHub Actions 目前未指定憑證輸出參數。
+憑證固定輸出在 validator 執行檔旁的 `certificate.json`，全部通過後會覆寫同名檔案。GitHub Actions 也直接執行 validator，在全部通過後產生憑證。
 
 ## v3／v4 共用 JSON 正規化規則
 
@@ -94,10 +88,10 @@ v1／v2 字串 payload 仍使用原始字串 bytes 驗章；v3 物件 payload �
 目前 AES key 與 ECDSA 簽章私鑰都內嵌在 validator.cpp，編譯後成為執行檔的一部分。原本的 `keys/secret_key.hex` 已移除。預設執行：
 
 ```powershell
-.\validator.exe --testcases testcases/testcases.enc.json --python python
+.\validator.exe
 ```
 
-加密工具使用 `--validator-source validator.cpp` 讀取同一把內嵌 AES key，所以更新測資不必重建外部 key 檔。CI 也使用此流程。`--secret-key` 仍可選填作為測試／自訂 key 的覆寫參數，明確指定但不存在的檔案會報錯，不會自動回退到內嵌 key。
+加密工具使用 `--validator-source validator.cpp` 讀取同一把內嵌 AES key，所以更新測資不必重建外部 key 檔。CI 也使用此流程。validator 固定使用內嵌金鑰，無法透過參數覆寫。
 
 AES 十六進位字串與 ECDSA PEM 私鑰現在以 DATA / MASK 兩組等長 XOR 位元組儲存，使用時才還原，離開使用範圍時清除該暫存字串。volatile 讀取避免編譯器將還原結果折疊成明文常數。加密工具會還原相同的 AES key，既有測資與公鑰不需更換。
 
