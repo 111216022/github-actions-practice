@@ -317,6 +317,25 @@ struct KeyCleanup {
     KeyCleanup& operator=(const KeyCleanup&) = delete;
 };
 
+// 清除上次或本次未完成的憑證；無法刪除時必須明確回報錯誤。
+bool remove_certificate(const fs::path& path) {
+    if (path.empty()) return true;
+    std::error_code error;
+    const auto type = fs::symlink_status(path, error);
+    if (fs::is_directory(type)) {
+        std::cerr << "error: Certificate path is a directory: " << path.u8string() << '\n';
+        return false;
+    }
+    const bool removed = fs::remove(path, error);
+    if (error) {
+        std::cerr << "error: Cannot remove certificate: " << path.u8string()
+                  << ": " << error.message() << '\n';
+        return false;
+    }
+    if (removed) std::cout << "Certificate removed: " << path.u8string() << '\n';
+    return true;
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -340,6 +359,8 @@ int main(int argc, char** argv) {
         const auto testcases_path = executable_directory / "testcases.json.enc";
         script = executable_directory / "hello.py";
         certificate_path = executable_directory / "certificate.json";
+        // 在讀取解答及解密測資前作廢舊結果，前置驗證失敗也不留下舊憑證。
+        if (!remove_certificate(certificate_path)) return 2;
         if (!fs::is_regular_file(script))
             throw std::runtime_error("Cannot find hello.py: " + script.u8string());
         auto bytes = testcase_crypto::read_binary(script);
@@ -353,6 +374,7 @@ int main(int argc, char** argv) {
         cases = testcase_crypto::parse(plain);
         tests_hash = testcase_crypto::sha256(plain);
     } catch (const std::exception& error) {
+        remove_certificate(certificate_path);
         std::cerr << "error: " << error.what() << '\n'; return 2;
     }
     const auto evaluation_start = Clock::now();
@@ -394,6 +416,7 @@ int main(int argc, char** argv) {
     }
     const auto runtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - evaluation_start).count();
     if (status != 0) {
+        if (!remove_certificate(certificate_path)) return 2;
         std::cout << "Certificate skipped: not all testcases passed.\n";
     }
     if (status == 0) {
@@ -414,6 +437,8 @@ int main(int argc, char** argv) {
             if (!output) throw std::runtime_error("Cannot write certificate");
             std::cout << "Certificate written: " << fs::absolute(certificate_path).u8string() << '\n';
         } catch (const std::exception& error) {
+            // 寫入中途失敗時也移除不完整的憑證。
+            remove_certificate(certificate_path);
             std::cerr << "error: " << error.what() << '\n'; return 2;
         }
     }

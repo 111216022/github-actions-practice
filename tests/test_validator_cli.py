@@ -188,7 +188,7 @@ class ValidatorCliTests(unittest.TestCase):
         result = subprocess.run([str(self.project / CLI.name)], cwd=self.folder,
                                 capture_output=True, encoding="utf-8", timeout=15)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(certificate.read_bytes(), updated)
+        self.assertFalse(certificate.exists())
 
 
 if __name__ == "__main__":

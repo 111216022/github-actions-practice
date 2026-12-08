@@ -26,7 +26,7 @@ python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --ou
 python scripts/crypto_testcases.py verify --input certificate.json --public-key keys/public_key.pem
 ```
 
-固定使用 validator 內既有的示範 ECDSA 私鑰簽章，對應公鑰為 `keys/public_key.pem`。AES secret key 也內嵌在 validator.cpp，編譯後存在 validator.exe 裡，不讀取外部 key 檔案。全部測資通過後自動產生執行檔旁的 `certificate.json`，同名檔案已存在時直接覆寫。測資未全部通過時不更新憑證，既有檔案仍是上次成功的結果。
+固定使用 validator 內既有的示範 ECDSA 私鑰簽章，對應公鑰為 `keys/public_key.pem`。AES secret key 也內嵌在 validator.cpp，編譯後存在 validator.exe 裡，不讀取外部 key 檔案。每次不帶參數執行時，先刪除執行檔旁的舊 `certificate.json`，只有整批測資全部通過才重新產生憑證。答案錯誤、執行異常、逾時、必要檔案遺失或測資驗證失敗，都不保留舊憑證；寫入失敗也會清除不完整檔案。無法刪除時明確回報錯誤並以代碼 2 結束。傳入參數會直接拒絕執行，不變更憑證。
 
 Python 加密、解密與驗章工具仍使用各自的參數；移除參數功能的範圍僅限 validator。
 
@@ -35,6 +35,14 @@ Python 加密、解密與驗章工具仍使用各自的參數；移除參數功�
 ```powershell
 python scripts/crypto_testcases.py decrypt --input testcases.json.enc --output testcases/decrypted.json --validator-source validator.cpp
 ```
+
+## 測資防竄改的驗證方式
+
+`testcases.json.enc` 使用 **AES-256-GCM**，格式為標頭 `TESTCASES-ENC-v2`（含結尾 NUL）、12-byte nonce、密文及 16-byte authentication tag。標頭與 nonce 也作為 AAD 納入驗證。C++ 解密時以 `EVP_DecryptFinal_ex` 檢查 tag；格式錯誤或驗證失敗即停止，不解析 JSON、不執行 hello.py，也不保留舊憑證。
+
+這能偵測密文、nonce、tag 或標頭被修改，但不能辨別「原始測資」與「持有同一 AES key 的人重新加密的測資」。AES key 內嵌在程式中，XOR 混淆無法防止還原；validator 本身也沒有固定可信的測資雜湊白名單。
+
+憑證的 `tests_sha256` 是明文測資原始 bytes 的 SHA-256，與其餘 payload 一起接受 ECDSA 簽章。下方的 `verify --testcases` 可將憑證與另一份可信的原始測資核對；只執行 `verify` 而未指定測資，僅會驗章，不會核對測資。ECDSA 私鑰同樣內嵌，這仍是示範用途，不能視為防止持有私鑰者偽造的保證。
 
 ## v4 摘要憑證
 
