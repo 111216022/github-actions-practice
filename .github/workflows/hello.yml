@@ -34,6 +34,7 @@ jobs: # 定義工作流程中要執行的工作。
 
       - name: Prepare encrypted testcases
         shell: bash
+        # 僅使用已提交的可信雜湊；CI 不可自動加上 --pin-tests-sha256 接受新測資。
         run: |
           python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output testcases.json.enc --validator-source validator.cpp
 

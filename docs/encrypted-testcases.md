@@ -30,6 +30,23 @@ python scripts/crypto_testcases.py verify --input certificate.json --public-key 
 
 Python 加密、解密與驗章工具仍使用各自的參數；移除參數功能的範圍僅限 validator。
 
+### 正式更新可信測資
+
+一般加密指令只接受與 `validator.cpp` 內 `TRUSTED_TESTS_SHA256` 相同的明文，不會自動改變可信雜湊。確定要採用新測資時，先修改 `testcases/testcases.json`，再明確指定 `--pin-tests-sha256`：
+
+```powershell
+python scripts/crypto_testcases.py encrypt --input testcases/testcases.json --output testcases.json.enc --validator-source validator.cpp --pin-tests-sha256
+$env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH
+g++ -std=c++17 -O2 -Wall -Wextra -pedantic -static validator.cpp -o validator.exe -lcrypto -lws2_32 -lgdi32 -lcrypt32
+.\validator.exe
+```
+
+工具只讀取一次明文，以同一份 bytes 加密並計算 SHA-256；密文成功寫入後，才更新原始碼中的可信雜湊。它不會重新編譯執行檔，必須完成上述編譯步驟，再一起發布新的 validator 與密文。若寫檔中途失敗，須修正問題後重跑指令；不同版本的密文與 validator 不會因而被接受。
+
+提交時一併檢查測資、密文及 `validator.cpp` 的雜湊變更。GitHub Actions 使用一般加密指令，**不使用 `--pin-tests-sha256`**，因此單獨更改測資不會自動取得信任。使用 `--secret-key` 的獨立加密仍可處理任意合法測資，但不能更新 validator 的可信雜湊。
+
+雜湊涵蓋原始 bytes，包括空白、換行與 BOM；`.gitattributes` 固定這份測資 JSON 以 LF checkout，避免 Windows 與 Linux 的自動換行轉換造成不符。編輯器若重新縮排或改成 CRLF，也需要經過明確的測資更新流程。
+
 手動解密：
 
 ```powershell
@@ -40,7 +57,15 @@ python scripts/crypto_testcases.py decrypt --input testcases.json.enc --output t
 
 `testcases.json.enc` 使用 **AES-256-GCM**，格式為標頭 `TESTCASES-ENC-v2`（含結尾 NUL）、12-byte nonce、密文及 16-byte authentication tag。標頭與 nonce 也作為 AAD 納入驗證。C++ 解密時以 `EVP_DecryptFinal_ex` 檢查 tag；格式錯誤或驗證失敗即停止，不解析 JSON、不執行 hello.py，也不保留舊憑證。
 
-這能偵測密文、nonce、tag 或標頭被修改，但不能辨別「原始測資」與「持有同一 AES key 的人重新加密的測資」。AES key 內嵌在程式中，XOR 混淆無法防止還原；validator 本身也沒有固定可信的測資雜湊白名單。
+AES-GCM 能偵測密文、nonce、tag 或標頭被修改，但持有同一 AES key 的人仍能產生有效的新密文（見 [cryptography 的 AESGCM 說明](https://cryptography.io/en/46.0.0/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)）。因此 validator 另外內嵌一份固定可信的明文 SHA-256：
+
+1. AES-GCM 解密成功後，對記憶體中那份明文原始 bytes 計算 SHA-256，與編譯時固定的 `TRUSTED_TESTS_SHA256` 比對。不符即回傳 2，不解析測資、不執行 `hello.py`，並清除舊憑證。
+2. 解析並逐筆執行同一份已驗證的明文測資；雜湊不從執行後的外部檔案重算。
+3. 全部測資通過後，組成憑證 payload，再將準備簽署的 `payload.tests_sha256` 與內嵌值核對。相同才載入私鑰、簽章及寫入憑證；不符回傳 2 並清除憑證。
+
+因此，即使明文與密文一起被替換，且攻擊者知道 AES key、重新產生有效 GCM tag，原本的 validator 仍會拒絕。相同明文使用新的 nonce 重新加密則可以通過。執行時不讀取明文 JSON、原始碼或外部雜湊檔，也不接受參數或環境變數覆寫可信值。
+
+這層保護以 **validator 執行檔及其建置來源可信** 為前提。能修改原始碼重新編譯或修改執行檔的人，也能替換可信雜湊或移除檢查；單純把雜湊藏在程式裡無法解決這個問題。CI 若接受未審核的 validator、工作流程或可信雜湊變更，也不構成獨立的安全邊界。
 
 憑證的 `tests_sha256` 是明文測資原始 bytes 的 SHA-256，與其餘 payload 一起接受 ECDSA 簽章。下方的 `verify --testcases` 可將憑證與另一份可信的原始測資核對；只執行 `verify` 而未指定測資，僅會驗章，不會核對測資。ECDSA 私鑰同樣內嵌，這仍是示範用途，不能視為防止持有私鑰者偽造的保證。
 
@@ -59,7 +84,7 @@ python scripts/crypto_testcases.py decrypt --input testcases.json.enc --output t
 | `tests_sha256` | 實際解密並解析的明文測資 JSON 原始 bytes 的 SHA-256 |
 | `total` | 總測資筆數，整數 |
 
-不再包含 results、passed_count、逐筆時間或其他重複欄位。逐筆判分、終端輸出維持不變。全部通過才讀取私鑰並簽章；有任何失敗回傳 1 且不產生憑證；設定、解密或輸出錯誤回傳 2。新版驗章後的整體 PASS 由 `passed == total` 判斷，不以 passed 是否非零判斷。驗章工具回傳 0 表示驗證成功，結果 PASS／FAIL 另行顯示。
+不再包含 results、passed_count、逐筆時間或其他重複欄位。逐筆判分、終端輸出維持不變。全部通過且測資雜湊相符才讀取私鑰並簽章；有任何測試失敗回傳 1 且不產生憑證；設定、解密、測資雜湊不符或輸出錯誤回傳 2。新版驗章後的整體 PASS 由 `passed == total` 判斷，不以 passed 是否非零判斷。驗章工具回傳 0 表示驗證成功，結果 PASS／FAIL 另行顯示。
 
 `runtime_ns` 使用 steady_clock 從第一筆測試前計時到最後一筆判分與終端輸出完成，包括 Python 啟動、程式執行、判分及輸出，不包含前置解密、載入或後續簽章；奈秒是記錄單位，不代表時鐘有奈秒精度。
 

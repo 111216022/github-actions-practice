@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from scripts.crypto_testcases import encrypt, embedded_secret, verify_certificate
+from tests.validator_fixture import fixture_validator
 
 
 
@@ -33,6 +34,7 @@ class ValidatorCliTests(unittest.TestCase):
         encrypted = self.project / "testcases.json.enc"
         data = json.dumps([{"id": "case", "input": self.input.read_bytes().decode("utf-8-sig"),
                             "expected": self.expected.read_bytes().decode("utf-8-sig")}]).encode()
+        shutil.copy2(fixture_validator(data), self.project / CLI.name)
         encrypted.write_bytes(encrypt(data, embedded_secret(CLI.parent / "validator.cpp")))
         (self.project / "certificate.json").unlink(missing_ok=True)
         return subprocess.run(

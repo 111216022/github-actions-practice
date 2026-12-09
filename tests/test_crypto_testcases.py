@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from cryptography.exceptions import InvalidTag, InvalidSignature
 from scripts.crypto_testcases import decrypt, encrypt, generate_keys, generate_secret, verify_certificate, verify_testcases, canonical_json, certificate_passed, embedded_secret
+from tests.validator_fixture import fixture_validator
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,9 +64,9 @@ class CryptoTestcasesTests(unittest.TestCase):
             generate_keys(self.private, self.public)
         self.assertEqual(self.private.read_bytes(), original)
 
-    def run_validator(self, script="import sys; print(sum(map(int, sys.stdin.read().split())))"):
+    def run_validator(self, script="import sys; print(sum(map(int, sys.stdin.read().split())))", trusted_data=None):
         cli = "validator.exe" if os.name == "nt" else "validator"
-        shutil.copy2(ROOT / cli, self.folder / cli)
+        shutil.copy2(fixture_validator(self.data if trusted_data is None else trusted_data), self.folder / cli)
         (self.folder / "hello.py").write_text(script, encoding="utf-8")
         (self.folder / "certificate.json").unlink(missing_ok=True)
         return subprocess.run(
@@ -77,7 +78,7 @@ class CryptoTestcasesTests(unittest.TestCase):
         project = self.folder / "預設測資 project"
         project.mkdir()
         cli = "validator.exe" if os.name == "nt" else "validator"
-        shutil.copy2(ROOT / cli, project / cli)
+        shutil.copy2(fixture_validator(self.data), project / cli)
         (project / "hello.py").write_text(
             "import sys; print(sum(map(int, sys.stdin.read().split())))", encoding="utf-8",
         )
@@ -196,7 +197,7 @@ class CryptoTestcasesTests(unittest.TestCase):
     def test_source_change_in_last_case_prevents_certificate(self):
         data = json.dumps([{"id": "one", "input": "2 3", "expected": "5"}]).encode()
         self.encrypted.write_bytes(encrypt(data, self.secret.read_bytes()))
-        result = self.run_validator("from pathlib import Path; Path(__file__).write_text('print(0)'); print(5)")
+        result = self.run_validator("from pathlib import Path; Path(__file__).write_text('print(0)'); print(5)", trusted_data=data)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("Source changed during validation", result.stderr)
         self.assertFalse((self.folder / "certificate.json").exists())
@@ -333,7 +334,7 @@ class CryptoTestcasesTests(unittest.TestCase):
                 with patch("scripts.crypto_testcases.validate_cases"):
                     encrypted = encrypt(data, self.secret.read_bytes())
                 self.encrypted.write_bytes(encrypted)
-                result = self.run_validator("print('MUST NOT EXECUTE')")
+                result = self.run_validator("print('MUST NOT EXECUTE')", trusted_data=data)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertNotIn("MUST NOT EXECUTE", result.stdout)
 
@@ -341,7 +342,7 @@ class CryptoTestcasesTests(unittest.TestCase):
         value = "中文😀\x00\t \r\n\n"
         data = json.dumps([{"id": "unicode", "input": value, "expected": value}], ensure_ascii=True).encode()
         self.encrypted.write_bytes(encrypt(b"\xef\xbb\xbf" + data, self.secret.read_bytes()))
-        result = self.run_validator("import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())")
+        result = self.run_validator("import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())", trusted_data=b"\xef\xbb\xbf" + data)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_native_decryption_rejects_corrupt_headers_and_truncation(self):

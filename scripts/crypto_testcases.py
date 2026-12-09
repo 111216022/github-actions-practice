@@ -16,6 +16,23 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 MAGIC = b"TESTCASES-ENC-v2\x00"
+TRUSTED_HASH_PATTERN = re.compile(
+    rb'(static const char TRUSTED_TESTS_SHA256\[\] = ")([0-9a-f]{64})(";)'
+)
+
+
+def embedded_tests_sha256(source):
+    matches = list(TRUSTED_HASH_PATTERN.finditer(source))
+    if len(matches) != 1:
+        raise ValueError("Expected exactly one valid TRUSTED_TESTS_SHA256 in validator source")
+    return matches[0].group(2).decode("ascii")
+
+
+def pin_tests_sha256(source, data):
+    """Update only the trusted hash, preserving all other source bytes/newlines."""
+    embedded_tests_sha256(source)
+    digest = hashlib.sha256(data).hexdigest().encode("ascii")
+    return TRUSTED_HASH_PATTERN.sub(lambda m: m.group(1) + digest + m.group(3), source)
 
 
 def validate_cases(data):
@@ -237,6 +254,9 @@ def main():
         keys = command.add_mutually_exclusive_group(required=True)
         keys.add_argument(f"--{key}-key", type=Path)
         keys.add_argument("--validator-source", type=Path, help="Use the AES key embedded in validator.cpp")
+        if name == "encrypt":
+            command.add_argument("--pin-tests-sha256", action="store_true",
+                                 help="Approve these plaintext bytes in --validator-source; rebuild validator afterwards")
     try:
         args = parser.parse_args()
         if args.command == "keygen":
@@ -256,10 +276,27 @@ def main():
             key_path = args.secret_key or args.validator_source
             if args.output.resolve() in (args.input.resolve(), key_path.resolve()):
                 raise ValueError("Output must not overwrite the input or key")
+            pin = getattr(args, "pin_tests_sha256", False)
+            if pin and args.validator_source is None:
+                raise ValueError("--pin-tests-sha256 requires --validator-source")
+            if pin and args.input.resolve() == args.validator_source.resolve():
+                raise ValueError("Validator source must not overwrite the input")
             transform = encrypt if args.command == "encrypt" else decrypt
             secret = args.secret_key.read_bytes() if args.secret_key else embedded_secret(args.validator_source)
-            data = transform(args.input.read_bytes(), secret)
+            plain = args.input.read_bytes()
+            data = transform(plain, secret)
+            updated_source = None
+            if args.command == "encrypt" and args.validator_source is not None:
+                source = args.validator_source.read_bytes()
+                if pin:
+                    updated_source = pin_tests_sha256(source, plain)
+                elif not hmac.compare_digest(embedded_tests_sha256(source), hashlib.sha256(plain).hexdigest()):
+                    raise ValueError("Testcases SHA-256 mismatch: use --pin-tests-sha256 only for an approved testcase update, then rebuild validator")
             args.output.write_bytes(data)
+            if updated_source is not None:
+                args.validator_source.write_bytes(updated_source)
+                print("Pinned plaintext tests_sha256: " + hashlib.sha256(plain).hexdigest())
+                print("Rebuild validator before distributing or running the updated testcases")
     except InvalidSignature:
         parser.exit(2, "error: Invalid certificate signature\n")
     except InvalidTag:

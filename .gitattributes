@@ -1,0 +1,2 @@
+# The pinned SHA-256 covers exact plaintext bytes on Windows and Linux.
+/testcases/testcases.json text eol=lf

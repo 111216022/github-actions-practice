@@ -59,7 +59,7 @@ validator 不接受命令列參數；傳入任何參數都會以代碼 2 結束�
 
 解密與簽章固定使用內嵌金鑰。每次不帶參數執行時，先刪除執行檔旁的舊 `certificate.json`，只有整批測資全部通過才重新產生憑證。答案錯誤、程式異常、逾時、必要檔案遺失或測資驗證失敗，都不保留舊憑證；寫入失敗也會清除不完整檔案。無法刪除時會明確回報錯誤並以代碼 2 結束。傳入參數會直接拒絕執行，不變更憑證。
 
-測資使用 AES-256-GCM 驗證完整性，憑證另以 ECDSA 簽署明文測資的 SHA-256。驗證流程與內嵌金鑰的限制見[測資防竄改說明](docs/encrypted-testcases.md#測資防竄改的驗證方式)。
+測資使用 AES-256-GCM 驗證完整性，解密後再核對 validator 內嵌的可信明文 SHA-256。全部測資通過且簽章前 `tests_sha256` 再次核對相符，才產生 ECDSA 簽章憑證。即使使用正確 AES key 重新加密被修改的測資，原本的 validator 仍會拒絕。驗證流程與內嵌金鑰的限制見[測資防竄改說明](docs/encrypted-testcases.md#測資防竄改的驗證方式)。
 
 ### 已附測資
 
@@ -71,13 +71,13 @@ validator 不接受命令列參數；傳入任何參數都會以代碼 2 結束�
 .\validator.exe
 ```
 
-請直接修改 JSON 維護測資；原本 01～12 的 24 個文字檔已移除。修改後依[加密測資說明](docs/encrypted-testcases.md)重新產生密文。
+請直接修改 JSON 維護測資；原本 01～12 的 24 個文字檔已移除。正式更新時依[加密測資說明](docs/encrypted-testcases.md#正式更新可信測資)，以 `--pin-tests-sha256` 重新加密並更新原始碼中的可信雜湊，再重新編譯 validator。一般加密與 CI 不會自動更新可信雜湊。
 這些測資適用於 `hello.py` 範例的兩數相加規格；其他題目需要對應的題目規格與答案。
 
 ### GitHub Actions 自動驗證
 
 [hello.yml](.github/workflows/hello.yml) 會在每次 push 時自動觸發，不限分支。
-第一次請將 Workflow、`hello.py`、`validator.cpp`、`testcase_crypto.hpp`、`scripts`、`requirements.txt`、`tests`、`keys/public_key.pem` 與 `testcases/testcases.json` 一併提交並推送到 GitHub。
+第一次請將 Workflow、`.gitattributes`、`hello.py`、`validator.cpp`、`testcase_crypto.hpp`、`scripts`、`requirements.txt`、`tests`、`keys/public_key.pem`、`testcases/testcases.json` 與 `testcases.json.enc` 一併提交並推送到 GitHub。
 之後學生只要修改 `hello.py`、commit 並 push，就不需要在本機開終端機執行 validator。
 
 ```text
@@ -87,7 +87,7 @@ validator 不接受命令列參數；傳入任何參數都會以代碼 2 結束�
 ```
 
 Workflow 會編譯 C++17 Validator、準備 Python 3.12 並執行整合測試，再用內嵌 AES key 將 `testcases/testcases.json` 加密為根目錄的 `testcases.json.enc`，直接執行 validator 驗證並在全部通過後產生憑證。
-目前共 12 組；日後直接在 JSON 新增測資並推送，即會自動納入驗證。CI 不需要本機私密金鑰。
+目前共 12 組；日後在 JSON 新增測資後，須先執行上述可信測資更新流程，再一併推送測資、密文及內嵌雜湊變更。CI 不需要本機私密金鑰，也不會自行核准新測資。
 每組解答最多執行 5 秒，失敗後仍會繼續驗證其餘測資。
 答案錯誤、程式異常、逾時、JSON 格式錯誤或完全沒有測資，都會讓驗證步驟失敗。
 
@@ -139,6 +139,9 @@ PowerShell 可使用 `$LASTEXITCODE` 取得結束代碼。
 - `hello.py`：使用者撰寫的解答，目前為兩數相加範例。
 - `validator.cpp`：固定路徑的測資解密、子程序執行、逾時控制、答案比對與憑證簽章。
 - `tests/test_validator_cli.py`：透過 CLI 實際執行程式的整合測試。
+- `tests/test_trusted_testcases.py`：使用正式編譯的 validator，測試已知 AES key 後替換測資仍被拒絕，以及可信雜湊更新流程。
+
+CLI 與解析器測試會另行編譯綁定特定測試資料的暫存 validator，依測資快取重用，需要 `g++`（或設定 `CXX` 為編譯器路徑）。不修改正式執行檔，也沒有加入執行時跳過雜湊檢查的選項。
 
 先編譯 Validator，再執行測試：
 

@@ -30,6 +30,15 @@
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
+// Trusted plaintext bytes, pinned by the maintainer before compiling this validator.
+// Never replace this value from runtime files, arguments or environment variables.
+static const char TRUSTED_TESTS_SHA256[] = "4babba889922f1aeda4c6eca1b197fa93acbc5726760a5b0613cb51fa2108126";
+
+void require_trusted_tests(const std::string& hash) {
+    if (hash != TRUSTED_TESTS_SHA256)
+        throw std::runtime_error("Testcases SHA-256 mismatch: not the testcases trusted by this validator; certificate not created");
+}
+
 // 驗證 UTF-8，拒絕過長編碼、代理碼與超出 Unicode 範圍的碼點。
 bool valid_utf8(const std::string& s) {
     for (size_t i = 0; i < s.size();) {
@@ -371,8 +380,9 @@ int main(int argc, char** argv) {
         auto secret = decode_embedded_key(EMBEDDED_AES_KEY_DATA, EMBEDDED_AES_KEY_MASK);
         KeyCleanup secret_cleanup(secret);
         auto plain = testcase_crypto::decrypt(encrypted, secret);
-        cases = testcase_crypto::parse(plain);
         tests_hash = testcase_crypto::sha256(plain);
+        require_trusted_tests(tests_hash);
+        cases = testcase_crypto::parse(plain);
     } catch (const std::exception& error) {
         remove_certificate(certificate_path);
         std::cerr << "error: " << error.what() << '\n'; return 2;
@@ -424,12 +434,14 @@ int main(int argc, char** argv) {
             auto final_bytes = testcase_crypto::read_binary(script);
             if (std::string(final_bytes.begin(), final_bytes.end()) != source_code)
                 throw std::runtime_error("Source changed during validation; certificate not created");
-            auto signing_key = decode_embedded_key(EMBEDDED_PRIVATE_KEY_DATA, EMBEDDED_PRIVATE_KEY_MASK);
-            KeyCleanup signing_cleanup(signing_key);
             nlohmann::json payload = {
                 {"algorithm", "ECDSA-P256-SHA256"}, {"format", "validator-certificate-v4"},
                 {"passed", passed_count}, {"runtime_ns", runtime_ns}, {"source_code", source_code},
                 {"source_file", script.filename().u8string()}, {"tests_sha256", tests_hash}, {"total", cases.size()}};
+            // Check the actual payload field before even loading the signing key.
+            require_trusted_tests(payload.at("tests_sha256").get<std::string>());
+            auto signing_key = decode_embedded_key(EMBEDDED_PRIVATE_KEY_DATA, EMBEDDED_PRIVATE_KEY_MASK);
+            KeyCleanup signing_cleanup(signing_key);
             nlohmann::json envelope = {{"payload", payload}, {"signature", testcase_crypto::sign(testcase_crypto::canonical_json(payload), signing_key)}};
             std::ofstream output(certificate_path, std::ios::binary | std::ios::trunc);
             output << envelope.dump(2) << '\n';
